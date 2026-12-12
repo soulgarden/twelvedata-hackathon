@@ -4,7 +4,7 @@
 
 [Observations](#which-observations-count) · [Evaluation](#one-evaluator-for-ordinary-rules) · [Streams](#ticks-and-interval-boundaries) · [Daily replay](#daily-data-and-replay) · [News](#news) · [Recovery](#alert-identity-and-recovery)
 
-**Current implementation** describes the source at `fc5fd78`. See
+**Current implementation** describes the source at `d60f2b4`. See
 [verification status](../README.md#verification-status) for tested builds.
 **Target** marks intended behavior by level. **Open** marks unsettled
 questions or hypotheses.
@@ -31,13 +31,11 @@ already rearms the rule because the crossing is false. With `price > 100`
 the condition stays true at that tick and only 99 rearms it. Both rules
 produce two alerts. A restart between committed ticks changes neither result.
 
-**Current implementation.** Price streams, daily REST indicators, backtests,
-restart recovery and a shared REST budget are in place. Rule validation
-also accepts inputs the evaluator cannot yet use. See
-[injected batches](#injected-batches) for the intraday rule skip.
-
-**Target (L4–L8).** Intraday indicators, stream scale, field evaluation,
-daily scheduling at scale, earnings and news remain targets.
+**Current implementation.** Price streams, daily REST indicators and
+[financial fields](#fundamentals-and-earnings), backtests, restart recovery
+and a shared REST budget are in place. Both feeds [skip intraday indicator
+rules](#injected-batches). Fresh news delivery remains an L8 target.
+See [local results](verification.md#local-results) for load test limits.
 
 **Sources.** The [brief][brief] includes the organizer's written clarification
 on indicator lines and mixed clocks. Q3–Q6 refer to the
@@ -55,15 +53,10 @@ be skipped.
 Constants adopt the surrounding clock. Each observation supplies the price
 and all other inputs for that symbol at the same position.
 
-Live daily polling skips rules with fields. Their backtests return `503`.
-
-**Target (L4, L6).** The table includes intended execution for intraday
-indicators and fields.
-
 | Inputs anywhere in the ordinary condition | Live check | Backtest |
 | --- | --- | --- |
 | Prices and optional constants | Every ordinary tick at its price | Replay daily closes |
-| One or more `1min`, `5min` or `1h` indicators, optionally with prices and constants | Every ordinary tick using the latest eligible closed candle per interval | Reject with `400` at the intraday input |
+| One or more `1min`, `5min` or `1h` indicators, optionally with prices and constants | Skipped today. **L4 target** is every ordinary tick using the latest eligible closed candle per interval | Reject with `400` at the intraday input |
 | A `1day` indicator or a `field`, optionally with other daily inputs, prices and constants | Each new completed daily candle at its close | Replay daily closes with aligned inputs |
 
 Two intraday intervals can share a tick. A price against a daily SMA uses
@@ -143,6 +136,7 @@ for pre-activation history across restart and rollback.
 Validate the whole request before accepting any part. A validation failure
 installs no rule, subscription or pending work. Each `400` explains what
 to fix and identifies the field path or tick index when applicable.
+Supply one instrument per symbol entry. Batch symbols are invalid.
 Keep symbol spelling and case intact. `EVAL:A` and `EVAL:a` are independent.
 After a [creation `503`](#ownership-and-activation), check
 `GET /users/{user_id}/rules` before retrying. Creation is not idempotent.
@@ -492,29 +486,44 @@ replay uses corrected history.
 
 ### Fundamentals and earnings
 
-**Current implementation.** Creation validates field paths. See
-[clock selection](#which-observations-count) for execution limits.
+**Current implementation (L6).** Create `field` rules through the API.
+The UI lists them as daily rules. Both live daily checks and replay can
+compare a field with another field, a daily indicator, a close or a constant.
 
-**Target (L6, L8).** A `field` reads an endpoint followed by a case-sensitive
-dotted path.
-For example, `earnings.earnings.0.surprise_prc` reads the latest report
-from `/earnings`. Either side can be a field. Segments must be nonempty.
-Digits alone index arrays from zero, without signs or leading zeros.
-Invalid syntax returns `400`. Dots have no escape and numeric segments
-cannot address object keys.
+A [field path](../app/engine/fields.go) starts with the endpoint, followed
+by case-sensitive dotted keys and zero-based array indexes. For example,
+`{"field":"earnings.earnings.0.surprise_prc"}` reads the latest report from
+`/earnings`. Segments must be nonempty. Indexes have no signs or leading
+zeros. Dots have no escape and numeric segments cannot address object keys.
+Invalid paths and account or batch endpoints return `400`. For `statistics`,
+a missing top-level key also resolves inside the provider's `statistics`
+wrapper. An explicit top-level null takes precedence.
 
-Accept finite numbers in double range and trimmed strings in JSON number
-syntax, including exponents. Thus `" 12 "` and `"1e2"` give 12 and 100.
-An absent path, index outside the array, null, units such as `"12 USD"`,
-nonnumeric data or overflow affects only that operand. Preserve other
-fields and apply the [missing input rule](#cold-indicators-missing-fields-and-outages).
+Finite numbers and trimmed strings in JSON number syntax work, including
+`" 12 "` and `"1e2"`. In a valid document an absent path, out-of-range index,
+null, units such as `"12 USD"`, nonnumeric data or overflow makes only that
+comparison false. A genuine zero remains usable. A matching explicit
+no-reports response can confirm absence. A timeout, malformed document
+or ambiguous error defers the live check or fails the whole replay with
+`503`, even under `any`. See [missing inputs](#cold-indicators-missing-fields-and-outages).
 
-Use a current snapshot at most 24 hours old, inclusive, measured from
-the last successful fetch. A failed refresh never extends its lifetime.
-Even delayed live checks use a snapshot valid at evaluation time. Freeze
-one current snapshot per symbol and request for the entire replay, including
+**ETFs and F03.** Twelve Data can return numeric earnings for SPY.
+The [brief][brief] treats ETF earnings as missing and F03 expects no alerts
+for SPY. When daily series metadata identifies an ETF, the engine skips
+`/earnings` and treats all its fields as missing, regardless of symbol.
+Other endpoints and sibling comparisons remain eligible.
+
+**Snapshots.** Each document can be up to 24 hours old, inclusive, from
+receipt. Failed refreshes never extend its lifetime. Live catch-up uses
+one current snapshot per rule and symbol for all pending closes. A field
+crossing needs the snapshot saved at the previous evaluated close. A
+pre-activation candle alone cannot supply it. Even an empty snapshot
+replaces the old one when the cursor advances.
+
+Replay freezes one current snapshot per symbol across all days, including
 crossing context. This introduces look-ahead bias. Today's report can
-change a simulated signal from before publication. See
+change a simulated signal from before publication. A valid window with
+no closed bars needs no field request and produces no alerts. See
 [FLD-01–11](engine-test-matrix.md#fundamentals-and-earnings).
 
 ### Why live alerts and backtests can differ
@@ -618,13 +627,14 @@ or rally may be unrecoverable. See [GAP-05 and GAP-08](engine-test-matrix.md#rea
 
 **Current implementation.** The brief allows 610 credits per minute across
 the engine. PostgreSQL reserves one credit before each outgoing REST call,
-including retries. The engine coalesces identical concurrent requests and
-reuses fresh results. Exhaustion or a recorded `429` blocks new reservations
+including retries and financial document requests. The engine coalesces
+identical concurrent requests and reuses fresh results. Exhaustion or a
+recorded `429` blocks new reservations
 until the next UTC minute. Restart, an unanswered call or clock rollback
 cannot refund spent capacity.
 
-**Target (L7).** Apply the shared budget to warm-up, fundamentals, analyst
-data and news as well. Honor tighter confirmed provider limits and reset
+**Target (L7).** Apply the shared budget to stream warm-up and news
+as well. Honor tighter confirmed provider limits and reset
 times. A stale response cannot increase the allowance. Give each waiting
 class a minimum share.
 Then prioritize repairs, warm-up, interactive replay, daily checks, field

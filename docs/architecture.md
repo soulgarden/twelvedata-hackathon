@@ -4,10 +4,9 @@
 
 [First alert](#the-first-alert) · [WebSocket](#process-and-ownership) · [Recovery](#input-and-recovery) · [Daily data](#daily-evaluation) · [Credits](#shared-provider-budget) · [L4 and L5](#l4-and-l5-targets)
 
-**Current implementation (`fc5fd78`).** The walkthrough follows the Go
-service and PostgreSQL transactions at this revision. See
-[verification status](../README.md#verification-status) for tested builds.
-The [L4 and L5 targets](#l4-and-l5-targets) describe planned work.
+The walkthrough follows the Go service and PostgreSQL transactions at `d60f2b4`.
+See [verification status](../README.md#verification-status) for tested
+builds and [L4 and L5 targets](#l4-and-l5-targets) for planned work.
 
 ## The first alert
 
@@ -60,6 +59,13 @@ symbol. Each tick visits only its symbol's rules. Each latch records the
 whole condition for one rule and symbol. Deletion leaves alerts intact.
 
 ## Process and ownership
+
+The [Makefile](../Makefile) builds the Vue app with Node.js 24, npm and
+Vite. Go [embeds the output](../web/embed.go) in the engine binary.
+[Gin](../app/engine/controller/server.go) serves the app at `/` and static
+files under `/assets/` alongside the API. The app uses the same user-scoped
+API as other clients. It displays daily field rules, which users create
+through the API only.
 
 One active engine uses one PostgreSQL database. For real symbols,
 [`LiveSymbols`](../app/engine/service/live.go) combines subscriptions across
@@ -138,19 +144,26 @@ locally. The [loader](../app/marketdata/repository/daily.go) fetches
 prices and distinct indicator requests outside a transaction. It aligns
 outputs by trading date and includes up to one preceding session for
 crossings. Live and replay share [`matchDaily`](../app/engine/service/daily.go),
-which calls the same `match` as ticks. At this revision `pollDaily` skips
-rules with fields and replay returns `503` for them. The
-[storage for field snapshots](../app/engine/repository/queries/save_daily.sql)
-is in place, but L6 evaluation is unavailable.
+which calls the same `match` as ticks.
+
+**Financial fields.** After finding eligible bars, `loadFields` excludes
+`earnings` for instruments identified as ETFs by daily metadata. The
+[client](../app/marketdata/repository/fields.go) groups the remaining paths
+by endpoint for each symbol. See [F03 and provider behavior](engine-semantics.md#fundamentals-and-earnings).
+The client [validates the document](../app/marketdata/repository/field_payload.go)
+before [resolving paths](../app/engine/fields.go). A confirmed missing value
+makes its comparison false. A failed request blocks the whole observation.
 
 **Live checks.** With a provider key, `RunDaily` polls at startup and waits
 one minute after each pass. For each eligible rule and symbol, `catchUp`
-loads history. `dailyChecks` requires overlap with any saved date before
-advancing and evaluates later closes in order, strictly after the
-[daily start time](engine-semantics.md#ownership-and-activation).
-[`SaveDaily`](../app/engine/repository/daily.go) rechecks membership and
-the cursor under the symbol lock, then commits the date, latch and alerts
-together. A failed fetch leaves that cursor in place.
+loads history. `pendingDaily` checks for overlap with any saved date before
+advancing. `dailyChecks` evaluates eligible closes in order, strictly after
+the [daily start time](engine-semantics.md#ownership-and-activation).
+It uses the saved fields for the exact predecessor and one current snapshot
+for all new closes in that pass. [`SaveDaily`](../app/engine/repository/daily.go)
+rechecks membership and the cursor under the symbol lock, then commits
+the date, latch, [field snapshot](../app/engine/repository/queries/save_daily.sql)
+and alerts together. A failed fetch leaves that cursor in place.
 
 **Session limits.** [`calendar.go`](../app/marketdata/repository/calendar.go)
 uses provider metadata to decide when a candle is final.
@@ -172,10 +185,12 @@ without room in the cache also remain eligible on every pass.
 
 **Replay.** `replay` uses `History` without live polling windows. With a
 valid zone but unknown session, it can use a trading date 15 minutes after
-the next local midnight. Each symbol starts privately armed. Replay writes
-no live rule state or alerts. [`closedWindow`](../app/marketdata/repository/parse.go)
-rejects an empty series. Detected gaps in required data fail the whole
-backtest with `503`. Missing stock or ETF sessions can escape both paths
+the next local midnight. Each symbol starts privately armed. Replay freezes
+one current field snapshot for the window and its predecessor. It writes
+no live state or alerts. [`closedWindow`](../app/marketdata/repository/parse.go)
+rejects an empty provider series. If valid history yields no closed bars,
+replay skips the symbol without fetching fields. Detected gaps in required
+data fail the whole backtest with `503`. Missing stock or ETF sessions can escape both paths
 when the returned dates agree. See [daily coverage and targets](engine-semantics.md#daily-data-and-replay).
 
 ## Shared provider budget
@@ -183,8 +198,15 @@ when the returned dates agree. See [daily coverage and targets](engine-semantics
 The [REST client](../app/marketdata/repository/client.go) reserves one
 credit per outgoing call, including retries. The [encoded request target](../app/marketdata/repository/request.go)
 groups indicator lines and keys the [cache](../app/marketdata/repository/cache.go).
-Identical concurrent requests share a fetch. Successful responses expire
-after a minute or sooner if a session becomes final.
+Identical concurrent requests share a fetch. Price and indicator responses
+expire after a minute or sooner if a session becomes final.
+
+Financial documents share the same credit budget. A separate in-memory
+cache stores up to 4,096 documents by endpoint and symbol, with a combined
+32 MiB limit on key and response bytes. It evicts the oldest insertions
+first. The client rechecks all document ages after loading the last endpoint
+in case a credit wait pushed an earlier response past 24 hours. Restart
+clears this cache while preserving committed field snapshots for crossings.
 
 [`TakeCredit`](../app/engine/repository/credits.go) enforces the
 [brief's allowance][data] of 610 credits in **fixed UTC minutes**. The
@@ -202,7 +224,8 @@ The local window does not establish the provider's reset time.
 ## L4 and L5 targets
 
 See the [brief][levels] and [acceptance checklist](verification.md#acceptance-checklist)
-for indicator coverage, accuracy and load criteria.
+for indicator coverage, accuracy and load criteria. The [synthetic stream
+run](verification.md#synthetic-stream-load-l5) covered a short price workload.
 
 **Target (L4).** Buffer real ticks from subscription onward while fetching
 finalized history. Process ticks in receipt order and reconcile candles by

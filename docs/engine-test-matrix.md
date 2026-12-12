@@ -4,7 +4,7 @@
 
 [Public cases](#public-crosswalk) · [HTTP](#http-contract) · [Activation](#ownership-and-activation) · [Ticks](#injected-ticks-and-transactions) · [Daily replay](#daily-windows-and-replay) · [Coverage by level](#coverage-by-level)
 
-**Current implementation** describes code at `fc5fd78`. **Target** identifies
+**Current implementation** describes the source at `d60f2b4`. **Target** identifies
 expected behavior by level. **Open** flags unresolved questions. See the
 [acceptance checklist](verification.md#acceptance-checklist) for requirements
 and [verification status](../README.md#verification-status) for results by build.
@@ -235,8 +235,8 @@ For a complete pair define the sign of `left − right` by comparison. Above req
 
 ## Readiness and failed observations
 
-**Target (L4, L6).** Cold stream indicators and missing fields require
-evaluation support. See [current limits](engine-semantics.md#which-observations-count).
+**Current implementation.** Daily evaluation handles missing fields.
+Cold stream indicators remain an [L4 target](engine-semantics.md#which-observations-count).
 
 A **cold** indicator has too few closed bars. Q4 makes its leaf false for `EVAL:`. A **missing** path needs a valid payload or explicit confirmation of no data. Under the project failure policy, an unavailable required input blocks the affected evaluation. Test all three even when another branch decides the Boolean result.
 
@@ -487,8 +487,9 @@ Monday cursor. Compare live alerts and cursor with a separate replay.
 
 ## Fundamentals and earnings
 
-**Target (L6, L8).** These cases require field evaluation. Creation alone
-does not establish integration. See [execution limits](engine-semantics.md#fundamentals-and-earnings).
+**Current implementation (L6).** Daily checks and replay evaluate fields,
+including earnings. See [ETF handling for F03](engine-semantics.md#fundamentals-and-earnings)
+and [local results](verification.md#local-results). Fresh news remains an L8 target.
 
 | ID | Priority | Layer | Basis | Input or schedule | Pass criterion or decision |
 | --- | --- | --- | --- | --- | --- |
@@ -607,7 +608,10 @@ Use a small independent reference evaluator. Enumerate short traces exhaustively
 
 ## Trader journeys
 
-**Target (L9).** Evaluate the trader workflow separately from API coverage.
+**Current implementation (L9).** The embedded Vue app supports price and
+daily indicator rule creation, rule lists and alert inspection. Field creation
+is API-only. Verify [trader workflows](l9-ui.md#acceptance-criteria) separately.
+UX-01 still depends on L4.
 
 | ID | Priority | Layer | Basis | Input or schedule | Pass criterion or decision |
 | --- | --- | --- | --- | --- | --- |

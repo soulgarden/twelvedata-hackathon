@@ -2,7 +2,7 @@
 
 [Guide](../README.md) · [Previous: Architecture](architecture.md) · [Next: Deployment](deployment.md)
 
-[Prerequisites](#prerequisites) · [Local checks](#local-checks) · [Public checks and restart](#public-checks-and-restart) · [Reading the results](#reading-the-results) · [Independent checks](#independent-checks) · [Acceptance checklist](#acceptance-checklist) · [Submission](#submission)
+[Prerequisites](#prerequisites) · [Local checks](#local-checks) · [Local results](#local-results) · [Public checks and restart](#public-checks-and-restart) · [Reading the results](#reading-the-results) · [Independent checks](#independent-checks) · [Acceptance checklist](#acceptance-checklist) · [Submission](#submission)
 
 Use the [README status table](../README.md#verification-status) for past
 results. This chapter explains how to collect evidence for a specific build.
@@ -13,18 +13,24 @@ suggested tests and open questions.
 ## Prerequisites
 
 Run [Makefile](../Makefile) targets from the repository root. Start with
-Go 1.26+ and GNU Make. For the offline suite, install a C compiler for the
-race detector, `golangci-lint`, Python 3.8+, Helm and Mike Farah's `yq` v4.
+Go 1.26+, Node.js 24 with npm and GNU Make. For the offline suite,
+install a C compiler for the race detector, `golangci-lint`, Python 3.8+,
+Helm and Mike Farah's `yq` v4.
 The [organizer's checks](https://github.com/twelvedata/hackathon-backend/tree/2e3823144cdefe625be24935c35fd06313dd95b6/evals)
 use the Python standard library. Leave the runner and fixtures unchanged.
 `EVAL_DIR` defaults to `../../twelvedata/hackathon-backend/evals`. To use
 a different checkout, set it to that checkout's `evals` directory.
 
+- **UI.** `make web-ci` installs locked dependencies with `npm ci`.
+  `make web-build` and `make web-test` each depend on it. The first builds
+  Vue with Vite and the second runs the Node tests. Populate the npm cache
+  before working offline. Both `make run` and `make build` build the UI
+  before Go embeds it. The running engine needs no Node process.
 - **Build.** `make build` produces `bin/engine`. Set `DATABASE_URL` before
   running `bin/engine serve`. `make run` builds a temporary executable and
   supplies local defaults for `DATABASE_URL` and `HTTP_ADDR`. Both accept
   overrides from the environment. Make generates Go bindings as needed.
-  On a fresh clone run `make generate` before direct Go commands.
+  On a fresh clone run `make generate web-build` before direct Go commands.
 - **Database.** Use Docker Compose v2 for `make db-up`, `make db-status`
   and `make db-down`. If you change `POSTGRES_PORT`, use the same value
   for Compose, the engine and checks. Alternatively, supply an isolated local
@@ -49,12 +55,13 @@ supply a local `TEST_DATABASE_URL`. Tests start their own engines and send
 
 | Command | What it checks |
 | --- | --- |
-| `make check` | Offline checks without a running database or provider. Verifies modules, OpenAPI, organizer fixtures, generated code, formatting, race tests, lint and Helm. |
+| `make check` | Offline checks without a running database or provider. Builds and tests the UI. Verifies modules, OpenAPI, organizer fixtures, generated code, formatting, race tests, lint and Helm. |
 | `make check-local` | With PostgreSQL running, builds the binary, runs `check`, then integration tests, organizer validation and CRUD, and an injected crossing across two restarts. |
 | `make check-levels` | Runs `check-local` first, then the original runner against loopback REST and WebSocket fakes. Checks subscriptions, rearming and restart on the same storage. |
 | `make check-live-levels` | Builds a local engine with real Twelve Data feeds. See the [Makefile](../Makefile) for the default `LIVE_ONLY` sections. Stream includes restart. This target runs separately from `check-local`. |
 | `make check-live-levels LIVE_ONLY=daily` | Runs the daily section only. Skips stream and restart. |
-| `make check-live-levels LIVE_ONLY=stream` | Runs the stream section and restart. The daily and stream shortcuts omit validation and CRUD. |
+| `make check-live-levels LIVE_ONLY=fundamentals` | Runs F01–F03 and checks the empty F03 response directly. Skips stream and restart. |
+| `make check-live-levels LIVE_ONLY=stream` | Runs the stream section and restart. All three single-section shortcuts omit validation and CRUD. |
 
 The offline Go checks require empty output from `gofmt -l .`. In both Go
 modules, `CGO_ENABLED=1 go test -race ./...` and `golangci-lint run ./...`
@@ -70,12 +77,106 @@ A second restart must preserve that alert unchanged. See the
 missing-history variants.
 
 The [fake provider](../market_smoke_test.go) uses `public_candles.json`,
-adds synthetic daily history before the fixture for warm-up and scripts
-WebSocket prices. Once `valid_until` expires it skips the daily section,
-leaving L1 unchecked. The [live harness](../live_smoke_test.go) uses local
-HTTP even with real feeds. Neither local mode establishes public HTTPS access.
+adds synthetic daily history for warm-up and scripts WebSocket prices.
+The [live harness](../live_smoke_test.go) also uses local HTTP. Both default
+to validation, CRUD, daily, fundamentals and stream, followed by restart.
+For the pinned fixtures, default runs drop daily at 00:00 UTC on 13 December
+2026 and fundamentals at 00:00 UTC on 14 December. Explicit requests for
+an expired section fail. Check the sections actually run.
+
+When fundamentals run, the harness requires F01–F03 and repeats F03 under
+a separate user to require HTTP `200` with `{"alerts":[]}`. The fake can
+return a positive earnings surprise for SPY. Its daily metadata identifies
+an ETF, so the engine [skips that earnings request](engine-semantics.md#fundamentals-and-earnings).
+For the embedded UI, follow the [demo script](l9-ui.md#demo-script) and
+[acceptance criteria](l9-ui.md#acceptance-criteria) separately.
+
+## Local results
+
+**Clean archive of `d60f2b4` with Vue, 12 December 2026.** With PostgreSQL
+and simulated REST and WebSocket feeds, `make check-levels` passed **39/39**
+organizer checks and **3/3** after restart. `npm test` passed **21/21**.
+
+**L9 browser checks.** Desktop and mobile Chromium passed the local workflow
+with Go and PostgreSQL. Creating a rule and sending 99 → 101 → 102 produced
+one alert. The alert inspector, user switching and rule deletion also passed.
+This run preceded the final change to show both timestamps for deleted rules.
+
+**Go coverage on `a495751`.** With the race detector enabled, unit tests
+and local fakes covered 66.51% of module statements. Adding PostgreSQL
+integration and smoke tests raised coverage to 78.53%. For handwritten Go
+the figures were 77.21% and 91.88%, respectively.
+
+**Earlier candidate with live REST and WebSocket, 12 December 2026.**
+The engine ran locally over HTTP with PostgreSQL. Engine SHA-256
+`ac3be650027590948f22f4021d4a43a94d4171c4745cca2775ce93807598693f`
+includes the ETF fix and predates the empty replay window fix and final UI
+build. The organizer's runner passed **39/39** checks including reachability
+1/1, validation 8/8, CRUD 5/5, daily 13/13, fundamentals 3/3 (F01–F03)
+and stream 9/9. Detection latency was 320 ms median and 321 ms maximum.
+After `SIGKILL` and relaunch on the same storage, restart passed **3/3**.
+Measured from the kill, the engine received a BTC/USD tick at 430.847 ms
+and the observer saw it marked processed at 529.036 ms. All 42 baseline
+alerts across all users survived. These timings measure recovery separately
+from stream detection latency.
+
+**Earlier build `adc9bc3`.** Two isolated runs used simulated feeds and
+live feeds respectively. Each passed validation 8/8, CRUD 5/5, daily 13/13,
+stream 9/9 and restart 3/3. Neither tested load. The live run measured
+12 ms median and 13 ms maximum detection latency across three alerts.
+After `SIGKILL`, an independent observer saw the restored ETH/USD
+subscription receive a tick at 1.885 s and PostgreSQL mark it processed
+at 1.936 s. All 20 rules and three alerts for the test user remained
+unchanged. An independent calculation over 272 live BTC/USD, ETH/USD
+and EUR/USD ticks matched 21/21 alerts, including a repeat firing after
+ETH/USD rearmed. Later changes affected intraday rule handling, backtest
+limits, daily polling, evaluation, REST requests and fields.
+
+### Synthetic stream load (L5)
+
+A separate working copy based on `fc5fd78` used a loopback WebSocket and
+PostgreSQL. For 200 users, 2,000 price rules and 200 symbols, the engine
+processed all 6,400 ticks in order. The sender ran for 15.956 s at a
+nominal 400 ticks/s.
+All 16,000 expected alerts matched by user, rule, symbol and receipt time.
+There were no missing, extra or duplicate alerts or duplicate IDs.
+Receipt-to-detection latency including queueing was 11.859 ms median,
+23.303 ms p95 and 62.521 ms maximum. The queue drained. Sampled engine
+RSS rose from 31,232 to 32,416 KiB during the feed. Sampling can miss peaks.
+This short run does not establish sustained memory bounds, full-market
+coverage, per-tick evaluation counts or live provider performance.
+
+### Synthetic daily load (L7)
+
+A separate source snapshot taken around 14:59 UTC used a loopback REST
+provider, PostgreSQL and a virtual clock for polling and credit windows.
+Each scenario covered 200 users sharing 2,000 instruments and produced
+exactly 4,000 distinct user/symbol alerts with the expected Friday close,
+field and session time. No UTC minute exceeded 610 calls.
+
+- With adjacent owners, 4,050 calls across seven UTC minute buckets advanced all
+  cursors in 5 min 50 s of simulated time. The next two polls spent no credits.
+- With separated owners, a `429` paused dispatch until the next UTC minute.
+  One request returned `503`. Two pairs were still pending after the first pass. The next
+  pass completed them, for 6,003 calls in 10 min 50 s. Owner order affects one-minute cache reuse.
+- At 250 ms per response, each daily pass took 16 min 40 s. After a
+  25-hour jump all fields refreshed and cursors advanced to Friday.
+  A separate two-request wall-clock test with the unmodified budget
+  waited 27.913 s after a `429` until the next UTC minute.
+
+The load tests drove polling directly with backdated activation and a
+modified SQL clock. Durations exclude real database and network overhead.
+They measure document age since receipt, leaving report age at the source,
+live throughput and contention with API traffic, streams and backtests
+unverified.
 
 ## Public checks and restart
+
+The expected public URL is <https://hackathon.soulgarden.pro/>. Over a
+private connection, smoke checks on deployed `d60f2b4` verified live AAPL
+earnings via REST, BTC prices via WebSocket, an injected `EVAL:` crossing,
+the UI and its assets. The origin passed TLS verification and returned
+HTTP `200`. Public DNS and external HTTPS access remain unverified.
 
 Use only an approved public HTTPS test engine with real feeds. The runner
 creates rules and can spend credits. Confirm reachability from outside the
@@ -119,9 +220,8 @@ make eval BASE_URL="$BASE_URL" EVAL_DIR="$EVAL_DIR" STATE_DIR="$STATE_DIR"
 
 ### Public L2/L3 only
 
-On `fc5fd78`, backtests with fields return `503`. The full suite therefore
-fails on fundamentals and stops before the restart check. On builds with
-field support, use the full suite first.
+Use the full suite first. Historically, `fc5fd78` returned `503` for field
+backtests and stopped before the restart check. Current builds evaluate fields.
 
 To check L2/L3 separately with authorization, repeat the
 [setup](#public-checks-and-restart) with a fresh `STATE_DIR`. This one-time

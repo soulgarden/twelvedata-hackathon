@@ -2,21 +2,25 @@
 
 Start here → [Rule behavior](docs/engine-semantics.md) → [Architecture](docs/architecture.md) → [Verification](docs/verification.md) → [Deployment](docs/deployment.md)
 
-Use the [HTTP API](api/openapi.yaml) to create rules for each user, backtest
-daily closes and read alerts. Combine comparisons and crossings with nested
-`all` and `any`. The engine evaluates price rules on WebSocket or injected
-ticks and daily indicators on completed sessions. Price-only rules also
-support daily backtests. Backtests accept integer `days` from 1 to 4996
-(default 30). Invalid values return `400` with a reason.
+Expected public URL: <https://hackathon.soulgarden.pro/>. Public DNS and
+external HTTPS access still need verification.
 
-An accepted rule may use [unsupported features](#verification-status).
-`/eval/ticks` stores ticks and evaluates price-only rules. It skips each
-entire rule containing an intraday indicator and preserves its latch.
+Open the embedded Vue app at [localhost:18080](http://127.0.0.1:18080/)
+to create price and daily indicator rules, review active rules and inspect
+alerts. The [HTTP API](api/openapi.yaml) also creates daily rules with
+[financial fields](docs/engine-semantics.md#fundamentals-and-earnings)
+and backtests daily closes. Supply an integer `days` from 1 to 4996
+(default 30). Invalid values return `400` with a reason.
+Combine comparisons and crossings with nested `all` and `any`.
+
+Both tick feeds evaluate price-only rules. They store ticks but skip any
+rule containing an intraday indicator and preserve its latch.
+See [verification status](#verification-status) for limits.
 
 ## Run locally
 
-Use Go 1.26+, GNU Make and Docker Compose v2. From the repository root,
-start without provider access.
+Use Go 1.26+, Node.js 24 with npm, GNU Make and Docker Compose v2.
+From the repository root, start without provider access.
 
 ```sh
 unset TWELVEDATA_API_KEY
@@ -29,7 +33,7 @@ schema and serves `http://127.0.0.1:18080` without authentication. You can
 manage rules, inject `EVAL:` prices and read alerts. The engine can also
 drain previously committed WebSocket inputs.
 
-Daily backtests need REST data. To enable REST and WebSocket feeds, stop
+Daily checks and backtests need REST data. To enable REST and WebSocket feeds, stop
 the engine, have your secret manager supply `TWELVEDATA_API_KEY` in the
 environment and restart with `make run`. A blank key fails startup. Keep
 credentials and secret file paths off the command line and out of logs and Git.
@@ -83,9 +87,9 @@ A blind retry can create a duplicate rule.
   unrecoverable. Retrying an injection after a lost response can repeat input.
 - **How are credits spent?** Each outgoing REST call, including retries,
   reserves one of 610 credits per UTC minute in PostgreSQL. Identical
-  concurrent requests share a fetch. Successful responses stay cached for
-  up to a minute. Exhaustion or a provider `429` blocks new reservations
-  until the next minute.
+  concurrent requests share a fetch. Price and indicator responses last
+  up to a minute and financial documents up to 24 hours. Exhaustion or
+  a provider `429` blocks new reservations until the next minute.
 
 ## Verify
 
@@ -96,39 +100,26 @@ or real feeds and how to check a public deployment.
 
 ## Verification status
 
-**These results apply only to `adc9bc3`.** Later builds changed intraday
-rule handling, backtest limits, daily polling, evaluation, REST requests
-and field handling. [Repeat both checks](docs/verification.md#local-checks)
-on the build you intend to report.
+On 12 December 2026, a clean archive of `d60f2b4` with Vue passed **39/39**
+organizer checks and **3/3** after restart with PostgreSQL and simulated
+feeds. All **21/21** UI tests passed. Private smoke checks on the deployed
+build covered live feeds, an injected crossing, the UI and HTTPS at the origin.
 
-On 12 December 2026, the organizer's `run_evals.py` passed validation **8/8**
-and CRUD **5/5** twice on isolated local HTTP and PostgreSQL instances.
-One run used simulated feeds and the other used live Twelve Data REST and
-WebSocket feeds. On that build, the corresponding Make targets are
-`make check-levels` and `make check-live-levels`. Detection latency across
-three live alerts was **12 ms median** and **13 ms maximum**. Neither run
-tested load or public HTTPS.
+The full live-feed results below (**39/39** and **3/3** after `SIGKILL`)
+come from an earlier local build, before the empty replay window fix and
+final UI changes. See [results by build](docs/verification.md#local-results).
 
-| Level | Local evidence and limits for that build |
+| Level | Implementation and local evidence |
 | --- | --- |
-| L1 Daily | **13/13** with fixtures and **13/13** with live REST. |
-| L2 Stream | **9/9** with simulated prices and **9/9** with live WebSocket prices. |
-| L3 Restart | **3/3** in each run after `SIGKILL` and recovery on the same storage. |
-| L4 Stream indicators | Intraday indicator execution unavailable. |
-| L5 Stream load | Memory and latency under load unverified. |
-| L6 Fundamentals | No field evaluation. |
-| L7 Daily load | Throughput and freshness at scale unverified. |
-| L8 Earnings and news | No earnings or news delivery. |
-| L9 UI | HTTP API only. |
-
-In the live L3 run, an independent observer saw the restored ETH/USD
-subscription receive a tick **1.885 s** after `SIGKILL`. PostgreSQL marked
-it processed **1.936 s** after the kill. All 20 rules and three alerts for
-the test user remained unchanged.
-
-An independent calculation over 272 live BTC/USD, ETH/USD and EUR/USD
-ticks matched **21/21** alerts, including a repeat firing after ETH/USD
-rearmed.
+| L1 Daily | 13/13 with live REST. [Session gaps](docs/engine-semantics.md#daily-data-and-replay) can affect replay. |
+| L2 Stream | 9/9 with live WebSocket prices over a local API. |
+| L3 Restart | 3/3 on the same storage. All 42 baseline alerts survived. |
+| L4 Stream indicators | Accepted but skipped on both feeds. |
+| L5 Stream load | [Short synthetic run](docs/verification.md#synthetic-stream-load-l5) matched 16,000 alerts. Long-term memory bounds unverified. |
+| L6 Fundamentals | Daily evaluation and replay implemented. F01–F03 passed. Create `field` rules via API only. |
+| L7 Daily load | [Synthetic tests](docs/verification.md#synthetic-daily-load-l7) covered 2,000 instruments with a simulated clock. |
+| L8 Earnings and news | Daily earnings fields work. Fresh news delivery is missing. |
+| L9 UI | Embedded Vue app at `/`. [Trader workflow](docs/l9-ui.md#demo-script) passed locally in desktop and mobile Chromium before the last timestamp change. |
 
 ## Next
 
