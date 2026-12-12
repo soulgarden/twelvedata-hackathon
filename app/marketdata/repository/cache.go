@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"container/list"
 	"context"
 	"strings"
 	"sync"
@@ -25,10 +26,20 @@ type entry struct {
 	fetchedAt time.Time // when the provider call started
 }
 
-type flight struct {
-	done chan struct{}
-	entry
-	err error
+type flight[T any] struct {
+	done   chan struct{}
+	result T
+	err    error
+}
+
+func (f *flight[T]) wait(ctx context.Context) (T, error) {
+	select {
+	case <-ctx.Done():
+		var zero T
+		return zero, ctx.Err()
+	case <-f.done:
+		return f.result, f.err
+	}
 }
 
 // Entitlements are specific to the endpoint and instrument, independent
@@ -41,24 +52,29 @@ func (r request) resource() resource {
 	return resource{endpoint: r.endpoint, symbol: strings.ToUpper(r.query.Get(paramSymbol))}
 }
 
-// cache holds successful responses briefly and coalesces identical calls.
+// cache holds successful responses and coalesces identical calls.
 type cache struct {
-	mu          sync.Mutex
-	ctx         context.Context
-	cancel      context.CancelFunc
-	workers     sync.WaitGroup
-	entries     map[string]entry
-	flights     map[string]*flight
-	lastSweep   time.Time
-	keyRejected bool // the API key is immutable for this client's lifetime
-	forbidden   map[resource]time.Time
-	live        map[string]liveWindow
+	mu            sync.Mutex
+	ctx           context.Context
+	cancel        context.CancelFunc
+	workers       sync.WaitGroup
+	entries       map[string]entry
+	flights       map[string]*flight[entry]
+	documents     map[string]cachedDocument
+	documentOrder list.List
+	documentBytes int
+	fieldFlights  map[string]*flight[fieldDocument]
+	lastSweep     time.Time
+	keyRejected   bool // the API key is immutable for this client's lifetime
+	forbidden     map[resource]time.Time
+	live          map[string]liveWindow
 }
 
 func newCache() *cache {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &cache{
-		ctx: ctx, cancel: cancel, entries: map[string]entry{}, flights: map[string]*flight{},
+		ctx: ctx, cancel: cancel, entries: map[string]entry{}, flights: map[string]*flight[entry]{},
+		documents: map[string]cachedDocument{}, fieldFlights: map[string]*flight[fieldDocument]{},
 		forbidden: map[resource]time.Time{}, live: map[string]liveWindow{},
 	}
 }
@@ -70,6 +86,9 @@ func (d *Daily) Close() {
 	// Serialize cancellation with the last possible workers.Go.
 	c.mu.Lock()
 	c.cancel()
+	clear(c.documents)
+	c.documentOrder.Init()
+	c.documentBytes = 0
 	c.mu.Unlock()
 	c.workers.Wait()
 }
@@ -83,23 +102,19 @@ func (d *Daily) load(ctx context.Context, req request, valid func(time.Time) boo
 		if f == nil {
 			return cached, err
 		}
-		select {
-		case <-ctx.Done():
-			return entry{}, ctx.Err()
-		case <-f.done:
+		e, err := f.wait(ctx)
+		if err != nil {
+			return entry{}, err
 		}
-		if f.err != nil {
-			return entry{}, f.err
-		}
-		if valid(f.fetchedAt) {
-			return f.entry, nil
+		if valid(e.fetchedAt) {
+			return e, nil
 		}
 	}
 	return entry{}, reasonError(ErrUnavailable, "a session closed during the request")
 }
 
 // lookup returns a usable cached entry, or a flight to wait for.
-func (d *Daily) lookup(req request, valid func(time.Time) bool) (entry, *flight, error) {
+func (d *Daily) lookup(req request, valid func(time.Time) bool) (entry, *flight[entry], error) {
 	c := d.cache
 	now := d.now()
 	c.mu.Lock()
@@ -113,29 +128,34 @@ func (d *Daily) lookup(req request, valid func(time.Time) bool) (entry, *flight,
 		}
 		delete(c.entries, req.key)
 	}
-	if f, ok := c.flights[req.key]; ok {
-		return entry{}, f, nil
-	}
-	f := &flight{done: make(chan struct{})}
-	c.flights[req.key] = f
-	c.workers.Go(func() { d.run(req, f) })
+	f := joinFlight(d, req, c.flights, d.fetch, func(e entry) { c.entries[req.key] = e })
 	return entry{}, f, nil
 }
 
-// run performs a coalesced call independently of any single caller.
-func (d *Daily) run(req request, f *flight) {
-	ctx, cancel := context.WithTimeout(d.cache.ctx, sharedFetchTimeout)
-	defer cancel()
-	f.resp, f.fetchedAt, f.err = d.fetch(ctx, req)
-	c := d.cache
-	c.mu.Lock()
-	delete(c.flights, req.key)
-	if f.err == nil {
-		c.entries[req.key] = f.entry
+// joinFlight shares the client lifetime, not a waiter's cancellation. Callers
+// hold mu and have checked that the client is open. save also runs under mu.
+func joinFlight[T any](d *Daily, req request, flights map[string]*flight[T],
+	fetch func(context.Context, request) (T, error), save func(T)) *flight[T] {
+	if f := flights[req.key]; f != nil {
+		return f
 	}
-	c.sweep(d.now())
-	c.mu.Unlock()
-	close(f.done)
+	c := d.cache
+	f := &flight[T]{done: make(chan struct{})}
+	flights[req.key] = f
+	c.workers.Go(func() {
+		ctx, cancel := context.WithTimeout(c.ctx, sharedFetchTimeout)
+		defer cancel()
+		f.result, f.err = fetch(ctx, req)
+		c.mu.Lock()
+		delete(flights, req.key)
+		if f.err == nil {
+			save(f.result)
+		}
+		c.sweep(d.now())
+		c.mu.Unlock()
+		close(f.done)
+	})
+	return f
 }
 
 // sweep drops expired entries at most once per TTL. Callers hold mu.
@@ -147,6 +167,11 @@ func (c *cache) sweep(now time.Time) {
 	for key, e := range c.entries {
 		if now.Sub(e.fetchedAt) >= cacheTTL {
 			delete(c.entries, key)
+		}
+	}
+	for key, doc := range c.documents {
+		if !freshDocument(doc.receivedAt, now) {
+			c.dropDocument(key)
 		}
 	}
 	for symbol, window := range c.live {

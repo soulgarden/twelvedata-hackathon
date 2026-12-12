@@ -33,7 +33,7 @@ type Budget interface {
 	BlockCredits(context.Context) error
 }
 
-// Daily reads closed daily candles and daily indicators for one symbol.
+// Daily reads closed daily candles, indicators and current financial fields.
 // It is safe for concurrent use.
 type Daily struct {
 	baseURL string
@@ -72,20 +72,20 @@ func refuseRedirect(*http.Request, []*http.Request) error {
 
 // fetch spends one credit and performs one provider call. It returns the
 // time the call started after the credit was granted.
-func (d *Daily) fetch(ctx context.Context, req request) (*response, time.Time, error) {
+func (d *Daily) fetch(ctx context.Context, req request) (entry, error) {
 	if err := d.acquire(ctx, req); err != nil {
-		return nil, time.Time{}, err
+		return entry{}, err
 	}
 	startedAt := d.now()
 	status, body, err := d.do(ctx, req)
 	if err != nil {
-		return nil, startedAt, err
+		return entry{}, err
 	}
 	resp, err := d.classify(ctx, req, status, body)
 	if err != nil {
-		return nil, startedAt, endpointError(req.endpoint, err)
+		return entry{}, endpointError(req.endpoint, err)
 	}
-	return resp, startedAt, nil
+	return entry{resp: resp, fetchedAt: startedAt}, nil
 }
 
 func (d *Daily) checkAccess(req request) error {
@@ -179,11 +179,22 @@ func transportError(ctx context.Context, err error) error {
 func (d *Daily) classify(ctx context.Context, req request, status int, body []byte) (*response, error) {
 	var resp response
 	decodeErr := json.Unmarshal(body, &resp)
+	if err := d.providerStatus(ctx, req, status, decodeErr == nil && resp.Status == statusError, resp.Code); err != nil {
+		return nil, err
+	}
+	if decodeErr != nil {
+		return nil, reasonError(ErrUnavailable, "malformed response")
+	}
+	return &resp, nil
+}
+
+// providerStatus applies the same credit and access rules to every payload.
+func (d *Daily) providerStatus(ctx context.Context, req request, status int, failed bool, bodyCode int) error {
 	code := status
 	// A conflicting error page must not turn a transient failure or a
 	// resource denial into a permanent key rejection.
-	if decodeErr == nil && resp.Status == statusError && (status == http.StatusOK || resp.Code == http.StatusTooManyRequests) {
-		code = resp.Code
+	if failed && (status == http.StatusOK || bodyCode == http.StatusTooManyRequests) {
+		code = bodyCode
 	}
 	switch {
 	case code == http.StatusUnauthorized || code == http.StatusForbidden:
@@ -195,17 +206,15 @@ func (d *Daily) classify(ctx context.Context, req request, status int, body []by
 			c.forbidden[req.resource()] = d.now().Add(forbiddenTTL)
 		}
 		c.mu.Unlock()
-		return nil, rejection(code)
+		return rejection(code)
 	case code == http.StatusTooManyRequests:
-		return nil, d.blockCredits(ctx)
+		return d.blockCredits(ctx)
 	case code >= http.StatusInternalServerError:
-		return nil, reasonError(ErrUnavailable, "provider error")
-	case status != http.StatusOK || decodeErr == nil && resp.Status == statusError:
-		return nil, rejection(code)
-	case decodeErr != nil:
-		return nil, reasonError(ErrUnavailable, "malformed response")
+		return reasonError(ErrUnavailable, "provider error")
+	case status != http.StatusOK || failed:
+		return rejection(code)
 	}
-	return &resp, nil
+	return nil
 }
 
 func rejection(code int) error {
