@@ -2,10 +2,9 @@ package service
 
 import (
 	"maps"
+	"math"
 	"slices"
 	"strings"
-
-	"github.com/soulgarden/twelvedata-hackathon/app/engine"
 )
 
 type pair struct{ left, right float64 }
@@ -39,42 +38,75 @@ type expression struct {
 	compare     comparison
 }
 
+// An observation contains all inputs for one tick or closed session. Keeping
+// the whole predecessor makes crossings independent of short-circuit order.
+type observation struct {
+	price  float64
+	values map[string]float64
+}
+
+type resolver func(observation) (float64, bool)
+
+func fromPath(path string) resolver {
+	return func(obs observation) (float64, bool) {
+		value, ok := obs.values[path]
+		return value, ok && !math.IsNaN(value) && !math.IsInf(value, 0)
+	}
+}
+
 type operand struct {
 	path    string
-	resolve func(price float64) float64
+	resolve resolver
 }
 
-func (e *expression) values(price float64) pair {
-	return pair{e.left.resolve(price), e.right.resolve(price)}
+func (e *expression) values(obs observation) (pair, bool) {
+	left, hasLeft := e.left.resolve(obs)
+	right, hasRight := e.right.resolve(obs)
+	return pair{left, right}, hasLeft && hasRight
 }
 
-func (e *expression) match(price float64, last *engine.Tick) bool {
+func (e *expression) match(now observation, last *observation) bool {
 	if e.group != "" {
 		all := e.group == groupAll
 		for _, child := range e.children {
-			if child.match(price, last) != all {
+			if child.match(now, last) != all {
 				return !all
 			}
 		}
 		return all
 	}
-	var previous pair
-	if last != nil {
-		previous = e.values(last.Price)
+	current, ok := e.values(now)
+	if !ok {
+		return false
 	}
-	return e.compare(e.values(price), previous, last != nil)
+	var previous pair
+	var hasPrevious bool
+	if last != nil {
+		previous, hasPrevious = e.values(*last)
+	}
+	return e.compare(current, previous, hasPrevious)
 }
 
-// Walk every branch, including those skipped during evaluation. Build the map
-// only on a firing so normal observations allocate no operand snapshots.
-func (e *expression) snapshot(price float64, values map[string]any) {
+// Walk even short-circuited branches. Missing operands keep their paths
+// and encode as JSON null, distinct from a measured zero.
+func (e *expression) snapshot(obs observation) map[string]any {
+	values := make(map[string]any)
+	e.collect(obs, values)
+	return values
+}
+
+func (e *expression) collect(obs observation, values map[string]any) {
 	if e.group != "" {
 		for _, child := range e.children {
-			child.snapshot(price, values)
+			child.collect(obs, values)
 		}
 		return
 	}
-	p := e.values(price)
-	values[e.left.path] = p.left
-	values[e.right.path] = p.right
+	for _, op := range [...]operand{e.left, e.right} {
+		if value, ok := op.resolve(obs); ok {
+			values[op.path] = value
+		} else {
+			values[op.path] = nil
+		}
+	}
 }

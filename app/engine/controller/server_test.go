@@ -15,6 +15,7 @@ import (
 
 	"github.com/soulgarden/twelvedata-hackathon/app/engine"
 	"github.com/soulgarden/twelvedata-hackathon/app/engine/controller/api"
+	"github.com/soulgarden/twelvedata-hackathon/app/engine/service"
 )
 
 const (
@@ -31,6 +32,7 @@ type stub struct {
 	days             int
 	rule             engine.Rule
 	alerts           []engine.Alert
+	replay           []engine.BacktestAlert
 	ticks            []engine.Tick
 	err              error
 }
@@ -61,9 +63,9 @@ func (s *stub) Alerts(_ context.Context, user, since string) ([]engine.Alert, er
 	return s.alerts, s.err
 }
 
-func (s *stub) Backtest(_ context.Context, user, id string, days int) error {
+func (s *stub) Backtest(_ context.Context, user, id string, days int) ([]engine.BacktestAlert, error) {
 	s.owner, s.id, s.days = user, id, days
-	return s.err
+	return s.replay, s.err
 }
 
 func (s *stub) Submit(_ context.Context, batch []engine.Tick) error {
@@ -105,6 +107,34 @@ func response(t *testing.T, handler http.Handler, req *http.Request, want int) s
 		return problem["error"]
 	}
 	return strings.TrimSpace(body)
+}
+
+type symbolStore struct{ replayStore }
+
+func (s *symbolStore) List(context.Context, string) ([]engine.Rule, error) {
+	return []engine.Rule{s.rule}, nil
+}
+
+func TestHTTPSymbols(t *testing.T) {
+	h := New(service.New(new(symbolStore)))
+	for _, bad := range []string{" AAPL", "AAPL ", " EVAL:A", "EVAL:A ", "eval:A", "Eval:A", "eVaL:A", "EVAL:A"} {
+		body := strings.Replace(ruleJSON, `"EVAL:A"`, fmt.Sprintf(`"EVAL:A",%q`, bad), 1)
+		if reason := request(t, h, "POST", rules, body, 400); !strings.Contains(reason, "symbols[1]") {
+			t.Errorf("rule %q: %s", bad, reason)
+		}
+		if bad == "EVAL:A" {
+			continue // Only a rule's symbol list requires uniqueness.
+		}
+		body = batch(tick("EVAL:A", 1, 1), tick(bad, 2, 2))
+		if reason := request(t, h, "POST", ticks, body, 400); !strings.Contains(reason, "ticks[1].symbol") {
+			t.Errorf("tick %q: %s", bad, reason)
+		}
+	}
+	const symbols = `["EVAL:A","EVAL:a","Brk.B","brk.b"]`
+	request(t, h, "POST", rules, strings.Replace(ruleJSON, `["EVAL:A"]`, symbols, 1), 201)
+	if got := request(t, h, "GET", rules, "", 200); !strings.Contains(got, `"symbols":`+symbols) {
+		t.Fatalf("changed symbols: %s", got)
+	}
 }
 
 func TestRuleRoundTripAndIsolation(t *testing.T) {
@@ -217,9 +247,35 @@ func TestInvalidJSONBeforeBinding(t *testing.T) {
 	request(t, h, "POST", ticks, strings.Repeat(" ", maxBodyBytes+1), 413)
 }
 
+func TestQueryParametersAreOperationSpecific(t *testing.T) {
+	s := new(stub)
+	h := New(s)
+	for _, tc := range []struct{ method, path, body, want string }{
+		{"GET", alerts + "?sinc=private", "", "only since"},
+		{"GET", alerts + "?days=1", "", "only since"},
+		{"GET", alerts + "?since=2026-01-01T00:00:00Z&extra=private", "", "only since"},
+		{"GET", backtest + "?dayz=1", "", "only days"},
+		{"GET", backtest + "?since=private", "", "only days"},
+		{"GET", backtest + "?days=5&Days=private", "", "only days"},
+		{"GET", rules + "?days=1", "", "no query parameters"},
+		{"POST", rules + "?since=private", ruleJSON, "no query parameters"},
+		{"DELETE", rules + "/r1?extra=private", "", "no query parameters"},
+		{"POST", ticks + "?extra=private", batch(tickJSON), "no query parameters"},
+	} {
+		reason := request(t, h, tc.method, tc.path, tc.body, 400)
+		if !strings.Contains(reason, tc.want) || strings.Contains(reason, "private") {
+			t.Errorf("%s %s: %s", tc.method, tc.path, reason)
+		}
+	}
+	if s.owner != "" || s.days != 0 || s.ticks != nil {
+		t.Fatal("invalid query reached the service")
+	}
+}
+
 func TestQueryAndErrors(t *testing.T) {
 	s := new(stub)
 	h := New(s)
+	s.err = engine.ErrUnavailable
 	request(t, h, "GET", backtest, "", 503)
 	if s.days != 30 || s.owner != "alice" || s.id != "r1" {
 		t.Fatalf("default query: %+v", s)
@@ -227,6 +283,14 @@ func TestQueryAndErrors(t *testing.T) {
 	request(t, h, "GET", backtest+"?days=5", "", 503)
 	if s.days != 5 {
 		t.Fatalf("got %d days", s.days)
+	}
+	s.err = nil
+	if body := request(t, h, "GET", backtest, "", 200); body != `{"alerts":[]}` {
+		t.Fatal(body)
+	}
+	s.replay = []engine.BacktestAlert{{Symbol: "MSFT", Date: "2026-12-11", Values: map[string]any{"condition.left": 460}}}
+	if body := request(t, h, "GET", backtest, "", 200); body != `{"alerts":[{"symbol":"MSFT","triggered_at":"2026-12-11","values":{"condition.left":460}}]}` {
+		t.Fatal(body)
 	}
 	for _, q := range []string{"days", "days=", "days=1&days=2", "days=0", "days=-1", "days=1.5", "days=xyz", "days=%xy"} {
 		request(t, h, "GET", backtest+"?"+q, "", 400)

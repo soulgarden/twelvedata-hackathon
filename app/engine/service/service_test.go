@@ -77,7 +77,7 @@ func TestCreatePreservesRule(t *testing.T) {
 		indicator(`"name":"t3ma","interval":"1day","v_factor":0.99999999999999999`),
 		indicator(`"name":"t3ma","interval":"1day","v_factor":10E-1`),
 		indicator(`"name":"t3ma","interval":"1day","v_factor":-0.00e1000000`),
-		indicator(`"name":"custom_name","interval":"1day","custom_param":[1,2],"series_type":"close"`),
+		indicator(`"name":"dpo","interval":"1day","centered":true,"series_type":"close"`),
 		indicator(`"name":"macd","interval":"1h","output":"macd_signal","fast_period":3,"slow_period":7,"signal_period":3`),
 		indicator(`"name":"bbands","interval":"1min","output":"middle_band","sd":0.5,"ma_type":"SMA"`),
 		indicator(`"name":"maxindex","interval":"1day","output":"maxidx"`),
@@ -101,7 +101,7 @@ func TestInvalidConditionPaths(t *testing.T) {
 		{threshold[:len(threshold)-1], "condition"},
 		{strings.Replace(threshold, "100", "1e999999", 1), "condition.right.value"},
 		{strings.Replace(threshold, "100", "1e-999999", 1), "condition.right.value"},
-		{indicator(`"name":"custom","interval":"1day","extension":[{"x":1e999999}]`), "condition.right.indicator.extension"},
+		{indicator(`"name":"sma","interval":"1day","extension":[{"x":1e999999}]`), "condition.right.indicator.extension"},
 		{indicator(`"name":"sma","interval":"1day","time_period":0.99999999999999999`), "condition.right.indicator.time_period"},
 		{indicator(`"name":"sma","interval":"1min","time_period":3.00000000000000001`), "condition.right.indicator.time_period"},
 		{indicator(`"name":"sma","interval":"1day","time_period":800.00000000000001`), "condition.right.indicator.time_period"},
@@ -146,6 +146,16 @@ func TestIndicatorValidation(t *testing.T) {
 		{`"interval":"1day"`, "name"},
 		{`"name":"rsi"`, "interval"},
 		{`"name":"rsi?key","interval":"1day"`, "name"},
+		{`"name":"custom","interval":"1day"`, "name"},
+		{`"name":"RSI","interval":"1day"`, "name"},
+		{`"name":"sma","interval":"1day","sd":2`, "sd"},
+		{`"name":"sma","interval":"1min","time_peroid":2`, "time_peroid"},
+		{`"name":"sma","interval":"1min","slow_period":2`, "slow_period"},
+		{`"name":"ad","interval":"1day","series_type":"close"`, "series_type"},
+		{`"name":"macd","interval":"1day","time_period":2`, "time_period"},
+		{`"name":"maxindex","interval":"1day","output":"maxindex"`, "output"},
+		{`"name":"vwap","interval":"1day","sd":2`, "sd_time_period"},
+		{`"name":"vwap","interval":"1day","sd_time_period":2`, "sd"},
 		{`"name":"rsi","interval":"13min"`, "interval"},
 		{`"name":"atr","interval":"1h"`, "name"},
 		{`"name":"roc","interval":"1h","time_period":0`, "time_period"},
@@ -194,23 +204,27 @@ func TestClockAndSymbols(t *testing.T) {
 func TestBacktestEligibility(t *testing.T) {
 	store := &ruleStore{user: "u", rule: engine.Rule{ID: "r", Symbols: []string{"A"}}}
 	s := New(store)
-	assertInvalid(t, s.Backtest(t.Context(), "u", "r", 0), "days")
-	if err := s.Backtest(t.Context(), "other", "r", 30); !errors.Is(err, engine.ErrNotFound) {
+	_, err := s.Backtest(t.Context(), "u", "r", 0)
+	assertInvalid(t, err, "days")
+	if _, err := s.Backtest(t.Context(), "other", "r", 30); !errors.Is(err, engine.ErrNotFound) {
 		t.Fatal(err)
 	}
 	for _, cond := range []string{daily, threshold, field} {
 		store.rule.Condition = []byte(cond)
-		if err := s.Backtest(t.Context(), "u", "r", 30); !errors.Is(err, engine.ErrUnavailable) {
+		if _, err := s.Backtest(t.Context(), "u", "r", 30); !errors.Is(err, engine.ErrUnavailable) {
 			t.Fatalf("missing daily data: %v", err)
 		}
 	}
 	store.rule.Condition = []byte(news)
-	assertInvalid(t, s.Backtest(t.Context(), "u", "r", 1), "condition.news")
+	_, err = s.Backtest(t.Context(), "u", "r", 1)
+	assertInvalid(t, err, "condition.news")
 	store.rule.Condition = []byte(stream)
-	assertInvalid(t, s.Backtest(t.Context(), "u", "r", 1), "condition.right.indicator.interval")
+	_, err = s.Backtest(t.Context(), "u", "r", 1)
+	assertInvalid(t, err, "condition.right.indicator.interval")
 	store.rule.Condition = []byte(threshold)
 	store.rule.Symbols = []string{"A", "EVAL:A"}
-	assertInvalid(t, s.Backtest(t.Context(), "u", "r", 30), "symbols[1]")
+	_, err = s.Backtest(t.Context(), "u", "r", 30)
+	assertInvalid(t, err, "symbols[1]")
 }
 
 func TestSinceRoundsUpToDatabasePrecision(t *testing.T) {
@@ -250,7 +264,7 @@ func TestParameterNamesAndProviderControls(t *testing.T) {
 		assertInvalid(t, err, "condition."+key)
 	}
 	for _, params := range []string{
-		`"name":"custom","interval":"1day","time_period":801,"extension":[123]`,
+		`"name":"tema","interval":"1day","time_period":801`,
 		`"name":"macd","interval":"1min","signal_period":801`,
 		`"name":"ema","interval":"1h","time_period":800`,
 	} {
@@ -262,16 +276,19 @@ func TestParameterNamesAndProviderControls(t *testing.T) {
 
 func TestTypedParametersAtServiceBoundary(t *testing.T) {
 	for _, tc := range []struct {
-		key, value string
+		name, key, value string
 	}{
-		{"series_type", "false"}, {"series_type", "[]"}, {"ma_type", "{}"}, {"ma_type", "12"},
-		{"sd", `"1"`}, {"sd", "null"}, {"centered", `"true"`}, {"multiplier", "1.5"},
-		{"multiplier", "1.00000000000000001"}, {"signal_period", "9007199254740992.1"},
-		{"time_period", "3." + strings.Repeat("0", 20000) + "1"}, {"v_factor", "-1e-999999"},
-		{"time_period", "0e1000000"}, {"v_factor", "1e999999"},
-		{"time_period", "[2]"}, {"signal_period", "false"}, {"v_factor", "1.01"}, {"acceleration", `"0.2"`},
+		{"bbands", "series_type", "false"}, {"sma", "series_type", "[]"},
+		{"ma", "ma_type", "{}"}, {"ma", "ma_type", "12"},
+		{"bbands", "sd", `"1"`}, {"bbands", "sd", "null"}, {"dpo", "centered", `"true"`},
+		{"keltner", "multiplier", "1.5"}, {"supertrend", "multiplier", "1.00000000000000001"},
+		{"macd", "signal_period", "9007199254740992.1"},
+		{"sma", "time_period", "3." + strings.Repeat("0", 20000) + "1"}, {"t3ma", "v_factor", "-1e-999999"},
+		{"ema", "time_period", "0e1000000"}, {"t3ma", "v_factor", "1e999999"},
+		{"sma", "time_period", "[2]"}, {"macd", "signal_period", "false"},
+		{"t3ma", "v_factor", "1.01"}, {"sar", "acceleration", `"0.2"`},
 	} {
-		params := `"name":"bbands","interval":"1day","` + tc.key + `":` + tc.value
+		params := `"name":"` + tc.name + `","interval":"1day","` + tc.key + `":` + tc.value
 		_, err := compile([]byte(indicator(params)))
 		assertInvalid(t, err, "condition.right.indicator."+tc.key)
 	}
@@ -310,7 +327,7 @@ func TestLongIndicatorPeriods(t *testing.T) {
 
 func TestSymbolValidationPaths(t *testing.T) {
 	assertInvalid(t, validateSymbols([]string{"A", "B", "C", "B"}), "symbols[3]: duplicate of symbols[1]")
-	for _, bad := range []string{"", " ", "EVAL:\t"} {
+	for _, bad := range []string{"", " ", "EVAL:\t", " AAPL", "AAPL\u00a0", " EVAL:A", "EVAL:A ", "eval:A", "Eval:A", "eVaL:A"} {
 		_, err := New(new(ruleStore)).Create(t.Context(), "u", engine.Rule{Symbols: []string{"A", bad}, Condition: []byte(threshold)})
 		assertInvalid(t, err, "symbols[1]")
 	}

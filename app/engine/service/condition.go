@@ -8,6 +8,8 @@ import (
 	"io"
 	"regexp"
 	"strings"
+
+	"github.com/soulgarden/twelvedata-hackathon/app/engine"
 )
 
 const (
@@ -34,10 +36,16 @@ const (
 )
 
 type condition struct {
-	root            *expression // Only price and constant operands have a resolver today.
+	root            *expression
 	news            bool
 	price           bool
+	hasField        bool
+	indicators      map[string]engine.IndicatorRequest
 	daily, intraday string // First dependency paths selecting each clock.
+}
+
+func (c *condition) priceOnly() bool {
+	return c.price && c.daily == "" && c.intraday == ""
 }
 
 const (
@@ -68,9 +76,7 @@ func compile(raw json.RawMessage) (*condition, error) {
 	switch {
 	case c.daily != "" && c.intraday != "":
 		return nil, invalid(reasonMixed, c.daily, c.intraday)
-	case c.daily != "" || c.intraday != "":
-		return &c, nil
-	case !c.price:
+	case !c.price && c.daily == "" && c.intraday == "":
 		return nil, invalid(reasonNoClock)
 	default:
 		c.root = root
@@ -185,24 +191,31 @@ func (c *condition) operand(input any, path string) (operand, error) {
 				return operand{}, invalid(reasonPrice, path)
 			}
 			c.price = true
-			op.resolve = func(price float64) float64 { return price }
+			op.resolve = func(obs observation) (float64, bool) { return obs.price, true }
 		case keyValue:
 			value, ok := finiteValue(raw)
 			if !ok {
 				return operand{}, invalid(reasonValue, path)
 			}
-			op.resolve = func(float64) float64 { return value }
+			op.resolve = func(observation) (float64, bool) { return value, true }
 		case keyField:
 			field, _ := raw.(string)
 			if !validField(field) {
 				return operand{}, invalid(reasonField, path)
 			}
 			c.daily = cmp.Or(c.daily, path+pathSeparator+keyField)
+			c.hasField = true
+			op.resolve = fromPath(path)
 		case keyIndicator:
-			interval, err := validateIndicator(raw, path+pathSeparator+keyIndicator)
+			request, interval, err := parseIndicator(raw, path+pathSeparator+keyIndicator)
 			if err != nil {
 				return operand{}, err
 			}
+			if c.indicators == nil {
+				c.indicators = make(map[string]engine.IndicatorRequest)
+			}
+			c.indicators[path] = request
+			op.resolve = fromPath(path)
 			if interval == intervalDaily {
 				c.daily = cmp.Or(c.daily, path+intervalPath)
 			} else {

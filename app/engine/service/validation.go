@@ -19,7 +19,7 @@ const (
 	keySymbols         = "symbols"
 	reasonSymbols      = "symbols: supply at least one symbol"
 	reasonDuplicate    = "symbols[%d]: duplicate of symbols[%d]"
-	reasonBlankSymbol  = "%s: supply a nonblank symbol or an EVAL: symbol with a nonblank suffix"
+	reasonSymbol       = "%s: supply a nonblank symbol without surrounding whitespace and use exactly EVAL: with a nonblank suffix for injected symbols"
 	finiteTag          = "finiteNumber"
 	wholeTag           = "wholeNumber"
 	atMostOneTag       = "atMostOne"
@@ -40,7 +40,11 @@ func newValidator() *validator.Validate {
 		textTag: func(f validator.FieldLevel) bool { _, ok := f.Field().Interface().(string); return ok },
 		boolTag: func(f validator.FieldLevel) bool { _, ok := f.Field().Interface().(bool); return ok },
 		symbolTag: func(f validator.FieldLevel) bool {
-			return strings.TrimSpace(strings.TrimPrefix(f.Field().String(), evalPrefix)) != ""
+			symbol := f.Field().String()
+			if suffix, ok := strings.CutPrefix(symbol, evalPrefix); ok {
+				return suffix != "" && strings.TrimSpace(symbol) == symbol
+			}
+			return isRealSymbol(symbol)
 		},
 		finiteTag: func(f validator.FieldLevel) bool {
 			n, ok := f.Field().Interface().(float64)
@@ -78,7 +82,7 @@ func validateSymbols(symbols []string) error {
 	if failures, ok := err.(validator.ValidationErrors); ok {
 		switch first := failures[0]; first.Tag() {
 		case symbolTag:
-			return invalid(reasonBlankSymbol, first.Namespace())
+			return invalid(reasonSymbol, first.Namespace())
 		case uniqueTag:
 			seen := make(map[string]int, len(symbols))
 			for i, symbol := range symbols {

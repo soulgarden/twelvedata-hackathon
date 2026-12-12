@@ -24,6 +24,8 @@ import (
 
 const (
 	rulesRoute      = "/users/:user_id/rules"
+	alertsRoute     = "/users/:user_id/alerts"
+	backtestRoute   = rulesRoute + "/:rule_id/backtest"
 	ticksRoute      = "/eval/ticks"
 	ruleInput       = "RuleInput"
 	tickBatch       = "TickBatch"
@@ -79,23 +81,26 @@ func (schemas bodySchemas) validateRequest(c *gin.Context) {
 		c.Params[i].Value = value
 	}
 
-	switch c.Request.Method {
-	case http.MethodGet:
-		if err := checkQuery(c.Request.URL.RawQuery); err != nil {
+	if raw := c.Request.URL.RawQuery; raw != "" && c.FullPath() != "" {
+		if err := checkQuery(c.FullPath(), raw); err != nil {
 			fail(c, http.StatusBadRequest, err.Error())
+			return
 		}
-	case http.MethodPost:
+	}
+	if c.Request.Method == http.MethodPost {
 		if schema := schemas[c.FullPath()]; schema != nil {
 			validateBody(c, schema)
 		}
 	}
 }
 
-func checkQuery(raw string) error {
+func checkQuery(route, raw string) error {
 	const (
 		days         = "days"
 		since        = "since"
-		invalidQuery = "query: invalid URL encoding for since or days"
+		invalidQuery = "query: invalid URL encoding"
+		noQuery      = "query: this operation accepts no query parameters"
+		unknownQuery = "query: only %s is allowed"
 		invalidCount = "%s: expected exactly one nonempty value"
 		invalidDays  = days + ": expected a positive integer"
 	)
@@ -103,19 +108,29 @@ func checkQuery(raw string) error {
 	if err != nil {
 		return errors.New(invalidQuery)
 	}
-	for _, key := range []string{days, since} {
-		values, ok := query[key]
-		if !ok {
-			continue
-		}
-		if len(values) != 1 || strings.TrimSpace(values[0]) == "" {
-			return fmt.Errorf(invalidCount, key)
-		}
-		if key == days {
-			n, err := strconv.ParseUint(values[0], 10, strconv.IntSize-1)
-			if err != nil || n == 0 {
-				return errors.New(invalidDays)
-			}
+	if len(query) == 0 {
+		return nil
+	}
+	var key string
+	switch route {
+	case alertsRoute:
+		key = since
+	case backtestRoute:
+		key = days
+	default:
+		return errors.New(noQuery)
+	}
+	values, ok := query[key]
+	if !ok || len(query) != 1 {
+		return fmt.Errorf(unknownQuery, key)
+	}
+	if len(values) != 1 || strings.TrimSpace(values[0]) == "" {
+		return fmt.Errorf(invalidCount, key)
+	}
+	if key == days {
+		n, err := strconv.ParseUint(values[0], 10, strconv.IntSize-1)
+		if err != nil || n == 0 {
+			return errors.New(invalidDays)
 		}
 	}
 	return nil

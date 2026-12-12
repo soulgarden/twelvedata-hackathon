@@ -10,11 +10,16 @@ import (
 )
 
 type Service struct {
-	store engine.Store
+	store  engine.Store
+	source engine.DailySource
 }
 
 func New(store engine.Store) *Service {
-	return &Service{store: store}
+	return NewWithDaily(store, nil)
+}
+
+func NewWithDaily(store engine.Store, source engine.DailySource) *Service {
+	return &Service{store: store, source: source}
 }
 
 const (
@@ -27,7 +32,6 @@ const (
 	reasonDays           = "days: expected a positive integer"
 	reasonNewsReplay     = "condition.news: news rules do not support backtests"
 	reasonIntradayReplay = "%s: backtests require the 1day interval"
-	reasonNoCandles      = "%w: daily candles unavailable"
 )
 
 func invalid(format string, args ...any) error {
@@ -50,9 +54,15 @@ func (s *Service) Create(ctx context.Context, userID string, rule engine.Rule) (
 	return s.store.Create(ctx, userID, rule)
 }
 
+// Stored rules can predate validation of the reserved prefix.
+func isRealSymbol(symbol string) bool {
+	return symbol != "" && strings.TrimSpace(symbol) == symbol &&
+		(len(symbol) < len(evalPrefix) || !strings.EqualFold(symbol[:len(evalPrefix)], evalPrefix))
+}
+
 func requireRealSymbols(symbols []string, operation string) error {
 	for i, symbol := range symbols {
-		if strings.HasPrefix(symbol, evalPrefix) {
+		if !isRealSymbol(symbol) {
 			return invalid(reasonRealSymbols, i, operation, symbol)
 		}
 	}
@@ -79,26 +89,26 @@ func (s *Service) Alerts(ctx context.Context, userID, since string) ([]engine.Al
 	return s.store.Alerts(ctx, userID, &lowerBound)
 }
 
-func (s *Service) Backtest(ctx context.Context, userID, ruleID string, days int) error {
+func (s *Service) Backtest(ctx context.Context, userID, ruleID string, days int) ([]engine.BacktestAlert, error) {
 	if validate.Var(days, positiveTag) != nil {
-		return invalid(reasonDays)
+		return nil, invalid(reasonDays)
 	}
 	rule, err := s.store.Get(ctx, userID, ruleID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := requireRealSymbols(rule.Symbols, operationBacktest); err != nil {
-		return err
+		return nil, err
 	}
 	condition, err := compile(rule.Condition)
 	if err != nil {
-		return engine.ErrUnavailable
+		return nil, engine.ErrUnavailable
 	}
 	if condition.news {
-		return invalid(reasonNewsReplay)
+		return nil, invalid(reasonNewsReplay)
 	}
 	if condition.intraday != "" {
-		return invalid(reasonIntradayReplay, condition.intraday)
+		return nil, invalid(reasonIntradayReplay, condition.intraday)
 	}
-	return fmt.Errorf(reasonNoCandles, engine.ErrUnavailable)
+	return s.replay(ctx, condition, rule.Symbols, days)
 }

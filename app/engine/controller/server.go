@@ -33,7 +33,7 @@ type Service interface {
 	List(context.Context, string) ([]engine.Rule, error)
 	Delete(context.Context, string, string) error
 	Alerts(context.Context, string, string) ([]engine.Alert, error)
-	Backtest(context.Context, string, string, int) error
+	Backtest(context.Context, string, string, int) ([]engine.BacktestAlert, error)
 	Submit(context.Context, []engine.Tick) error
 }
 
@@ -163,11 +163,18 @@ func (s server) BacktestRule(ctx context.Context, req api.BacktestRuleRequestObj
 	if req.Params.Days != nil {
 		days = *req.Params.Days
 	}
-	if err := s.svc.Backtest(ctx, req.UserId, req.RuleId, days); err != nil {
+	alerts, err := s.svc.Backtest(ctx, req.UserId, req.RuleId, days)
+	if err != nil {
 		return nil, err
 	}
-	// No daily data source yet. An empty success would hide missing observations.
-	return nil, engine.ErrUnavailable
+	result := make([]api.BacktestAlert, len(alerts))
+	for i, alert := range alerts {
+		result[i] = api.BacktestAlert{Symbol: alert.Symbol, Values: alert.Values}
+		if err := result[i].TriggeredAt.UnmarshalText([]byte(alert.Date)); err != nil {
+			return nil, engine.ErrUnavailable
+		}
+	}
+	return api.BacktestRule200JSONResponse{Alerts: result}, nil
 }
 
 func (s server) SubmitTicks(ctx context.Context, req api.SubmitTicksRequestObject) (api.SubmitTicksResponseObject, error) {

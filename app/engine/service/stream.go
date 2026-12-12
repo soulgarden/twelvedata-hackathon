@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -101,16 +102,20 @@ func prepare(ctx context.Context, symbols []string, states map[string]*engine.St
 				return nil, err
 			}
 			key := string(rule.Condition)
-			expr := compiled[key]
-			if expr == nil {
+			expr, found := compiled[key]
+			if !found {
 				condition, err := compile(rule.Condition)
-				if err != nil {
-					return nil, engine.ErrUnavailable
-				}
-				if condition.root == nil {
+				switch {
+				case err != nil:
+					if _, legacy := errors.AsType[indicatorError](err); !legacy {
+						return nil, engine.ErrUnavailable
+					}
+					// Cache a nil slot so positions still match state.Rules.
+				case !condition.priceOnly():
 					return nil, fmt.Errorf(reasonUnavailableInputs, engine.ErrUnavailable)
+				default:
+					expr = condition.root
 				}
-				expr = condition.root
 				compiled[key] = expr
 			}
 			bySymbol[symbol] = append(bySymbol[symbol], expr)
@@ -123,12 +128,20 @@ func prepare(ctx context.Context, symbols []string, states map[string]*engine.St
 // operands of every comparison, including branches skipped by short-circuiting.
 // Save it even without rules so a newly activated crossing has a predecessor.
 func applyTick(ctx context.Context, tick *engine.Tick, state *engine.StreamState, conditions []*expression, emit func(engine.Alert) error) error {
+	now := observation{price: tick.Price}
+	var previous *observation
+	if state.Last != nil {
+		previous = &observation{price: state.Last.Price}
+	}
 	for i, expr := range conditions {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if expr == nil {
+			continue // Preserve the stored latch of an incompatible rule.
+		}
 		rule := &state.Rules[i]
-		matched := expr.match(tick.Price, state.Last)
+		matched := expr.match(now, previous)
 		if matched && !rule.Latched {
 			alert := engine.Alert{
 				UserID:      rule.UserID,
@@ -136,9 +149,8 @@ func applyTick(ctx context.Context, tick *engine.Tick, state *engine.StreamState
 				Symbol:      tick.Symbol,
 				TriggeredAt: tick.Timestamp,
 				DetectedAt:  time.Now().UTC().Truncate(time.Microsecond),
-				Values:      make(map[string]any),
+				Values:      expr.snapshot(now),
 			}
-			expr.snapshot(tick.Price, alert.Values)
 			if err := emit(alert); err != nil {
 				return err
 			}

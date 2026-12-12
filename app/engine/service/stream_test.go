@@ -188,10 +188,22 @@ func TestOrderingPreservesSubNanoseconds(t *testing.T) {
 	}
 }
 
+func TestEvalSuffixesHaveIndependentState(t *testing.T) {
+	const lower = "EVAL:a"
+	store := batchWith(threshold)
+	store.states[lower] = &engine.StreamState{Rules: []engine.ActiveRule{active("1", threshold)}}
+	submit(t, store, tick(a, 101, next), tick(lower, 101, start), tick(a, 102, next))
+	if len(store.alerts) != 2 || store.alerts[0].Symbol != a || store.alerts[1].Symbol != lower {
+		t.Fatalf("unexpected alerts %+v", store.alerts)
+	}
+}
+
 func TestInputChecksBeforeStorage(t *testing.T) {
 	store := batchWith(threshold)
 	submit(t, store)
 	for _, bad := range []engine.Tick{
+		tick(" EVAL:A", 1, start), tick("EVAL:A ", 1, start),
+		tick("eval:A", 1, start), tick("Eval:A", 1, start),
 		tick("AAPL", 1, start), tick("EVAL: ", 1, start), tick(a, math.NaN(), start),
 		tick(a, math.Inf(-1), start), tick(a, 1, "2026-12-01"),
 	} {
@@ -260,6 +272,44 @@ func TestEventTimestampFormatting(t *testing.T) {
 		submit(t, store, tick(a, 101, input))
 		if len(store.alerts) != 1 || store.alerts[0].TriggeredAt != want || store.states[a].Last.Timestamp != want {
 			t.Fatalf("want %s, got %+v and %v", want, store.alerts, store.states[a].Last)
+		}
+	}
+}
+
+func TestInjectedLegacyIndicatorsPreserveRulePositions(t *testing.T) {
+	legacy := active("old", indicator(`"name":"sma","interval":"1min","retired_param":1`))
+	legacy.Latched = true
+	unknown := active("retired", indicator(`"name":"retired_method","interval":"1day"`))
+	store := batchWith(threshold)
+	store.states[a].Rules = append(store.states[a].Rules, legacy, active("cross", crossing), unknown)
+	store.states[b] = &engine.StreamState{Rules: []engine.ActiveRule{legacy, active("other", threshold)}}
+
+	submit(t, store, tick(a, 99, start), tick(b, 101, start), tick(a, 101, next))
+	var fired []string
+	for _, alert := range store.alerts {
+		fired = append(fired, alert.RuleID)
+	}
+	if !slices.Equal(fired, []string{"other", "1", "cross"}) {
+		t.Fatalf("unexpected alerts %v", fired)
+	}
+	if !reflect.DeepEqual(store.states[a].Rules[1], legacy) || !reflect.DeepEqual(store.states[b].Rules[0], legacy) ||
+		!reflect.DeepEqual(store.states[a].Rules[3], unknown) || store.states[a].Last.Price != 101 {
+		t.Fatalf("legacy state changed or valid tick was lost: %+v", store.states)
+	}
+}
+
+func TestInjectedLegacyDoesNotMaskOtherFailures(t *testing.T) {
+	for _, raw := range []string{
+		`{"left":`, strings.Replace(threshold, "gt", "unknown", 1),
+		indicator(`"name":"sma","interval":"1min","time_period":false`),
+		stream,
+	} {
+		store := batchWith(threshold)
+		old := indicator(`"name":"sma","interval":"1min","old":1`)
+		store.states[a].Rules = append(store.states[a].Rules, active("old", old), active("blocked", raw))
+		err := New(store).Submit(t.Context(), []engine.Tick{tick(a, 101, start)})
+		if !errors.Is(err, engine.ErrUnavailable) || len(store.alerts) != 0 || store.states[a].Last != nil {
+			t.Fatalf("expected complete rollback for %s: %v, %v", raw, err, store.alerts)
 		}
 	}
 }
