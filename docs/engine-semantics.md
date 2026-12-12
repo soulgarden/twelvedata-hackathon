@@ -7,8 +7,10 @@ per trading day. Both use the same test for a firing.
 This specification defines intended behavior. **Contract** refers to the
 [organizer brief][brief] at `2e38231`. **Q3–Q6** refer to separate direct
 answers from the organizer on 12 December 2026. **Decision** records a
-project choice. **Open** items require agreement.
-Operation names identify the corresponding HTTP requests in the API draft.
+project choice. **Open** items require agreement. See the [test matrix](engine-test-matrix.md)
+for reproducible examples. The revised [activation rule](#ownership-and-activation)
+allows crossings on the first eligible tick.
+Operation names identify the corresponding HTTP requests in [OpenAPI](../api/openapi.yaml).
 Only accepted observations can generate alerts. In stream rules, “every
 tick” excludes [WebSocket corrections](#websocket-corrections). Choosing a
 clock requires no additional mode, JSON property or endpoint.
@@ -32,15 +34,35 @@ an hourly EMA can use both because every tick gives a common observation
 point. Daily closes cannot reconstruct those intraday inputs. A price-only
 rule needs both uses because traders monitor ticks live and can ask how the
 rule would have behaved at the close. A backtest never switches the live clock.
+[News](#news) has a separate event source.
 
 **Contract.** For a mix of intraday indicators with a `1day` indicator or
 a `field`, the organizer permits either documented behavior or `400` with
 a reason. This case is subject to manual review and excluded from evals.
 
-**Open proposal.** Reject such a mix with `400`, even under `any`. Report
-both conflicting paths, e.g. `condition.all[0].left.field` and
-`condition.all[1].right.indicator.interval`. Silently picking a clock could
-miss ticks or repeatedly test a daily input.
+**Decision.** Reject that mix with `400`, even under `any`. Report both
+conflicting paths, e.g. `condition.all[0].left.field` and
+`condition.all[1].right.indicator.interval`. Also reject a tree containing
+only constants with `400`. A constant comparison inside a timed tree is valid.
+
+`EVAL:` supports ticks only. Reject daily rules, news and all replay for
+those symbols with `400`. If an operation is unsupported for any symbol in a list,
+reject the entire request and identify the offending symbol.
+
+### HTTP validation and reads
+
+**Decision.** Accept an empty string as a rule name. Return `400` for empty
+groups, blank symbols, duplicates in a rule's symbol list, an empty `EVAL:`
+suffix, duplicate JSON keys at any depth, invalid or unrepresentable numbers
+and unexpected fields. Require finite numbers representable as doubles.
+Allow extension parameters on indicators. Reject unsupported stream indicators
+and invalid known parameters with `400` and the path. Reject oversized bodies
+with `413` and missing or unsupported content types with `415`.
+
+Omitted `days` means 30 closed trading days. Omitted `since` means all retained
+alerts. Require a positive integer for `days` and an RFC 3339 instant for
+`since`. Empty, repeated or invalid values return `400`. Accept offsets on
+`since` and tick timestamps and normalize to UTC before ordering or filtering.
 
 ### Ownership and activation
 
@@ -55,13 +77,26 @@ Keep user operations public too, for compatibility with the [runner][runner].
 The path's `user_id` needs no registration and provides no proof of identity.
 Scope creation, lookup, `listRules`, `deleteRule`, `listAlerts` and replay to
 that user. A fresh user gets `200` with `{"rules":[]}`. Return original
-definitions with IDs. Deletion removes the rule from the list and stops
-future evaluation. Keep independent state per owner, rule and symbol.
+definitions with IDs. Deletion returns `204` without a body, removes the
+rule from the list and stops future evaluation. Keep its alerts. Delete and
+replay return `404` for unknown, deleted or other users' IDs. A replay already
+started finishes on its snapshot even after deletion. Keep independent
+state per owner, rule and symbol.
 
-Order activation and deletion against observations for each symbol. Creation
-starts armed and emits nothing from history. Process the first subsequent
-tick even if its event time predates the HTTP request, especially on
-`EVAL:` symbols. A daily rule starts with the first candle whose actual close
+Order activation and deletion against observations for each symbol. An
+injected batch falls wholly before or after a concurrent creation or deletion.
+Creation starts armed and emits nothing from history. Process the first
+subsequent tick even if its event time predates the HTTP request.
+
+**Revised decision.** A new stream rule can cross on its first eligible tick.
+Reconstruct its own operands at the immediately preceding accepted tick from
+that symbol's market data, even if it had no watchers then. Require a complete
+pair and proven continuity. Never copy another rule's state. For example,
+accept 99, create `price crosses_above 100`, then accept 101. Fire at 101.
+Without a proven predecessor, 101 only seeds the crossing. A preceding
+REST close alone cannot establish tick adjacency.
+
+A daily rule starts with the first candle whose actual close
 is strictly after creation. A late download of yesterday's close cannot
 trigger an alert. If the boundary is uncertain, defer evaluation until it
 can be established, then catch up from the first eligible close in order.
@@ -92,9 +127,9 @@ rule and symbol.
 1. Resolve the inputs needed throughout the tree. Handle temporary fetch
    failures before taking a Boolean decision, as described below.
 2. Evaluate against the old pairs. A first threshold can be true immediately.
-   A crossing without a usable previous pair is false. A stream rule gets
-   its first tick pair from its first observation. Daily history can supply
-   the preceding pair before the first eligible close.
+   A crossing without a usable previous pair is false. Use the preceding
+   tick as described under [activation](#ownership-and-activation) or the
+   preceding closed day for daily observations.
 3. Emit one alert with the firing values exactly when the whole tree is true
    and armed. A true root leaves the rule disarmed. A false root rearms it.
    A change of winning branch under `any` cannot itself produce an alert.
@@ -133,6 +168,11 @@ at most one day old. Share the 610 credits per minute across the entire engine,
 including warm-up and retries. The brief charges one credit per endpoint
 call. After `429`, wait until the next minute.
 
+**Decision.** Coalesce identical concurrent requests. Preserve spent credits
+and the wait after `429` across restarts. Measure field freshness from the
+last successful fetch. A snapshot is valid for up to and including 24 hours.
+A failed refresh never extends its lifetime.
+
 **Q4.** For real symbols, load initial candles from `/time_series` so
 indicators are ready from the first tick. `EVAL:` symbols have no API data.
 Until enough candles have closed, every comparison using the unready
@@ -156,14 +196,12 @@ A status code alone cannot establish absence. Treat timeouts, transport
 errors, `429`, `5xx` and malformed responses as temporary unavailability.
 Surface persistent authentication or configuration errors and stop blind
 retries. Do not equate arbitrary `4xx` responses with missing data. If a
-required input remains unavailable, fail the whole backtest. A partial list
-or an empty success could hide real firings.
+required input remains unavailable, fail the whole backtest with `503`.
+A partial list or an empty success could hide real firings.
 
 For live daily checks, retry a temporarily blocked date before advancing
-that rule and symbol to the next date. For streams, bound the buffer of
-pending ticks. Report any overflow that loses observations as a gap. Catch
-up in order. For prices, closes and indicators use only data through the
-event being evaluated. A delayed warm-up must exclude later candles.
+that rule and symbol to the next date. For streams, use the
+[ordered journal](#websocket-history-and-ticks) to catch up.
 
 A `field` always represents a current value. For each live daily check,
 including catch-up, use a current snapshot valid at evaluation time and
@@ -184,6 +222,14 @@ Compute `sma`, `ema`, `rsi`, `macd`, `bbands` and `roc` incrementally on closed
 candles. Use `roc` for percentage change. L4 requires agreement within 0.5%
 on identical candles.
 
+**Decision.** Follow the provider's treatment of edge cases, including a zero
+ROC base and flat RSI. Preserve genuine zero outputs. Never invent a number
+for an undefined output or emit a nonfinite value.
+
+The [provider measurements](indicator-research.md) distinguish observed
+outputs from inferred initialization and readiness. Short API windows
+can include prior history. The probes in IND-18 and IND-19 are diagnostics.
+
 ### Which time to use
 
 **Decision.** Let each input adapter supply the candle time and the trigger
@@ -203,6 +249,30 @@ and the client's alert read time play no part in this measurement.
 **Decision.** Capture receipt before queueing, preserve it through recovery
 and include queueing delay in latency. Injected timestamps follow a
 controlled clock and cannot measure L5 latency.
+
+### WebSocket history and ticks
+
+**Decision.** Skip frames with an invalid price or a missing or invalid
+timestamp. Quarantine implausible future minutes before advancing any state.
+Log a warning and increment a metric for each such frame. Ignore proven
+redeliveries. Equal price and time can still represent distinct ticks.
+
+Journal ordinary ticks and corrections in receipt order per symbol.
+Capture receipt time and order before queueing. Bound the queue and apply
+backpressure. Report lost observations as a gap. Retain all inputs needed
+for pending work through any log rotation. While history loads, buffer
+dependent work and let independent rules proceed. Evaluate each queued
+tick using only history at its position.
+A later correction cannot change that tick's inputs even if the worker has
+yet to process it.
+
+Merge `/time_series` with that timeline. Load each finalized candle once.
+Exclude open rows and stop before the earliest buffered ordinary minute.
+If REST had already finalized a minute when its first WebSocket frame
+arrived, handle the frame as a [correction](#websocket-corrections).
+After a disconnect, recover missing closed candles from REST while
+dependent evaluations wait. Replay buffered inputs in order. Repairing
+candles restores indicator history but cannot prove consecutive ticks.
 
 ### Candle changes and crossings
 
@@ -243,11 +313,15 @@ the second tick. Compare to the pair from the preceding tick.
 **Q6.** A WebSocket event for an older minute corrects the close of that
 minute's existing closed candle.
 
-**Decision.** For each WebSocket symbol, “older” means strictly earlier
-than the greatest provider minute accepted for that symbol. A correction
-never moves this boundary backward. A tick at the boundary remains
-ordinary even if the engine clock has advanced. Receipt time does not
-determine whether an event is a correction.
+**Decision.** Treat a minute as historical if already finalized from REST
+or strictly earlier than the greatest accepted provider minute for this
+symbol. A correction never moves the boundary backward. A tick for the
+current open minute remains ordinary even if the wall clock has advanced.
+
+If a target candle is missing within available history, try to recover the
+actual candle from REST. Never invent one on failure. Where the source
+provides version numbers, keep the latest version for each corrected
+minute. Otherwise apply corrections in receipt order. Ignore proven repeats.
 
 Preserve the current stream price, the last evaluated position, the root's
 armed state and all existing alerts with their original `values`. A correction
@@ -257,10 +331,10 @@ produces no retroactive alert. Never repeat an existing firing.
 Before evaluating ordinary ticks that follow a correction in the symbol's
 input order, recompute affected candles, including open or closed `5min`
 and `1h` candles, and then dependent indicators in closed-candle order.
-For each affected comparison with a valid previous pair, rebuild both
-operands from corrected history through the rule's last evaluated tick
-for that symbol. A correction cannot create a missing pair or bridge
-a [gap](#crossing-a-gap) in continuity.
+For each affected comparison, rebuild both operands of its valid previous
+pair through that pair's tick, including a proven pre-activation tick.
+A correction cannot invent a missing predecessor or bridge a
+[gap](#crossing-a-gap) in continuity.
 
 For example, suppose the last pair for `price crosses_above SMA` was
 `(100,101)`. A correction revises it to `(100,99)`. If the next ordinary
@@ -274,16 +348,28 @@ for the same symbol always rejects the entire batch with `400` and a reason.
 Return `200 {"accepted":N}` only after evaluating and committing the whole
 batch. Its alerts must be immediately readable.
 
-**Decision.** Serialize validation and processing of overlapping batches
-per symbol. Check timestamps against committed history and earlier entries
-in the request. Identify the tick index and symbol on a regression. If
-the last tick fails, discard all changes for every symbol, including
-in-memory candles, sequence positions, rule state and alerts.
+**Decision.** Accept only nonblank `EVAL:` symbols. An empty array succeeds
+with `{"accepted":0}`. Accept future timestamps and finite prices including
+zero and negative numbers. Serialize validation and processing per symbol
+across overlapping batches. Check timestamps against committed history
+and earlier entries in the request. Identify the tick index and symbol on
+a regression. If the last tick fails, discard all changes for every symbol,
+including in-memory candles, sequence positions, rule state and alerts.
 
 Equal timestamps are distinct ticks in processing order,
 preserving array order within a batch. For an armed `price > 100`, prices
 `101, 99, 102` at the same instant T produce two distinct alerts at T.
 Deduplicating by timestamp would lose the second one.
+
+The current HTTP contract has no idempotency key. A repeated creation
+creates another rule. Validate each injection as a new batch, even after
+a lost response.
+
+**Optional, final stage only if time permits.** Add
+`Idempotency-Key` to injection. Store the key, request identity and result
+atomically with the batch. For the same key and payload return the original
+response without applying the batch again. Return `409` on different payloads
+under the same key.
 
 ## Daily data and replay
 
@@ -301,12 +387,26 @@ snapshot per symbol and request for the entire replay, including any crossing
 context. This introduces look-ahead bias. A report available today can affect
 a simulated signal before its publication. Results may change on a later run.
 
-**Decision.** Live daily checks and replay use the same source of closed
-daily candles and aligned indicator values. Replay starts with private state
-for each symbol. Use earlier history for indicator warm-up and the immediately
-preceding closed day to seed crossing operands where available. Start the
-root armed on day one, as if subscribing at the window boundary. A threshold
-already satisfied yesterday can fire today. A crossing needs a real transition.
+**Decision.** Use case-sensitive field paths with nonempty dotted segments.
+Use unsigned zero-based decimal indexes without leading zeros. Invalid
+syntax returns `400`. A valid path that is absent in a successful response
+makes the comparison false. Accept numeric strings. Values with units or
+a percent sign are nonnumeric.
+
+Use the instrument's session close and provider confirmation when available.
+Live daily `triggered_at` is the actual session close in UTC. Replay keeps
+the trading date, even if UTC falls on another date. Accept a proven short
+listing history. Incomplete required data, including an unresolved gap in
+a series, fails replay with `503`. A daily revision updates cached history,
+subsequent calculations and new replays. Preserve prior alerts and emit
+nothing retroactively.
+
+Live and replay use the same source of closed candles and aligned indicators.
+Replay starts with private state for each symbol. Use earlier history for
+indicator warm-up and the immediately preceding closed day to seed crossing
+operands where available. Start the root armed on day one, as if subscribing
+at the window boundary. A threshold already satisfied yesterday can fire
+today. A crossing needs a real transition.
 The [fixture note][candles] supplies crossing context and the [public checks][checks]
 deliberately leave first-day policy undecided.
 
@@ -327,11 +427,28 @@ guarantee the same result as real-time monitoring.
 | `price > 100` | `98, 105, 97, 103, 96` fires at 105 and 103. The dip to 97 rearms the rule. | Prior close 98 and today's close 96 yield no alert. Both rallies disappear. |
 | `all(price crosses_above 100, price lt 105)` | `99, 106, 104` never fires. At 106 the upper bound fails. At 104 the crossing has passed. | Prior close 99 and today's close 104 fire today. Both tests hold on the same observation. |
 
+## News
+
+**Decision.** Use only the root condition `{"news":{}}`. Reject nesting,
+additional filters and replay with `400`. Earnings follow daily `field`
+semantics. A dated item qualifies if published strictly after activation,
+even on the first poll. For items without publication times, record the
+first successful poll per rule and symbol as a silent baseline. Only newly
+seen undated items after that baseline qualify.
+
+Emit once per eligible item, rule and symbol across polling and restart.
+Use a stable item ID, otherwise a canonical URL, otherwise a hash of
+source, publication time and headline. Persist the baseline and deduplication
+state. Distinct items never require a Boolean rearm.
+
+For news use publication time as `triggered_at`, or the item's first
+observation time when undated. Include available item metadata in `values`.
+
 ## Alert identity and recovery
 
 **Contract.** A live alert includes a unique `alert_id`, `rule_id`, `symbol`,
 `values` at firing and two UTC RFC 3339 timestamps. `triggered_at` identifies
-the tick or candle event (WebSocket receipt per **Q6**).
+the triggering event (WebSocket receipt per **Q6**).
 `detected_at` records when the engine detected the firing. `listAlerts`
 filters inclusively by `detected_at >= since`, oldest detection first.
 A delayed tick may therefore appear after the filter boundary even when
@@ -342,8 +459,14 @@ Both lists use `{"alerts":[]}` when empty.
 L3 requires rules and alerts to survive `SIGKILL` without repeats and live
 stream recovery within 30 seconds.
 
-**Decision.** Preserve exact event precision. Assign a durable per-symbol
-sequence to ticks. Use the symbol's trading date for daily events so repeated
+**Decision.** Break ties in `detected_at` by durable write order. For ordinary
+live and replay alerts key `values` by operand path in the original condition,
+for example `{"condition.left":101,"condition.right":100}`. Keep repeated
+indicators distinct, e.g. `condition.all[0].left` and `condition.all[1].left`.
+
+Return UTC instants with a trailing `Z`. Use zero, three or six fractional
+digits when exact, preserving finer precision when needed.
+Assign a durable per-symbol sequence to ticks. Use the symbol's trading date for daily events so repeated
 polls cannot repeat a firing. Commit each event position, rule transition
 and any alert as one logical result. Batching or recovery from a per-symbol
 journal is valid if it guarantees the same atomic outcome. Silent checks
@@ -351,8 +474,9 @@ can share a transaction. Injection still requires atomicity across the
 entire request.
 
 Restore rules, activation boundaries, original alert IDs and timestamps,
-pending work and committed positions for real and injected symbols. Restore
-the greatest provider minute accepted for each WebSocket symbol. Preserve
+pending work and committed positions for real and injected symbols. Resume
+journaled corrections in order. Restore the greatest accepted provider
+minute and finalized history for each WebSocket symbol. Preserve
 rearming, previous pairs, open candles and indicator state or enough data
 to reconstruct them. Restore previously ready indicators before evaluating
 dependent rules. Restart cannot turn a ready indicator cold.
@@ -390,7 +514,7 @@ committed firing does not imply idempotence of resubmitted batches.
 | `all(price < 105, price crosses_above 100)` with `99, 106, 104` | Silent. The comparison skipped at 106 must still remember 106. |
 | `any(price > 100, price < 110)` with `99, 111` | One firing at 99. The root stays true as the winning branch changes. |
 | `crosses_below` on pairs `(5,4), (5,5), (5,6)` | Fire only on the last pair. Equality also satisfies both inclusive thresholds. |
-| Submit A at T, B at T, then A before T in one batch | Reject index 2. Neither symbol advances. A corrected batch can immediately reuse T. |
+| Submit `EVAL:A` at T, `EVAL:B` at T, then `EVAL:A` before T in one batch | Reject index 2. Neither symbol advances. A corrected batch can immediately reuse T. |
 
 Check each row below twice, on a daily candle and a closed intraday candle.
 Use the same symbol, interval and calculation parameters for both operands.
@@ -406,55 +530,28 @@ For a fixture check, [D01][cases] expects AAPL to cross above 355 on
 multiplicities by symbol and date. It does not exercise injection.
 Test batch atomicity, immediate reads and restart identity directly.
 
-## Open decisions and draft proposals
+## Open decisions
 
-- **Time and gaps.** Agree on exact daily close timestamps, session boundaries,
-  polling times, missing source timestamps and incomplete history. Each
-  injected tick requires a timestamp.
-- **Open proposal for delayed evaluation.** Journal ordinary ticks and
-  corrections together in receipt order per WebSocket symbol. During
-  catch-up, read the snapshot at each tick's position. A tick queued before
-  a correction sees the earlier history even if its worker runs later.
-  The correction updates history for subsequent ticks and has no firing
-  position of its own.
-- **Open proposal for warm-up.** Consider both the greatest accepted
-  WebSocket minute and the closed minutes already finalized from REST.
-  Treat a first frame for a minute finalized before its arrival as a
-  correction without closing the candle twice. If ticks are already buffered,
-  stop warm-up before the earliest buffered minute even if REST returns
-  later candles.
-- **Open proposal for stream gaps.** After a loss of continuity, recover
-  missing closed candles from `/time_series` while affected rules wait for
-  their indicators. REST candles alone cannot prove tick adjacency.
-- **Correction limits.** Decide how much history to retain and recompute,
-  how to recover pending corrections after a crash, and how to order
-  repeated revisions and identify redeliveries. Define behavior for a
-  missing target, including an evicted or previously empty minute. Decide
-  how changing the close affects the candle's high and low.
-- **WebSocket timestamps.** Decide how to detect and handle invalid or
-  implausibly far-future timestamps before advancing the symbol's greatest
-  accepted minute.
-- **Indicator initialization.** Agree on lookback, warm-up, first valid value
-  and initialization for each of `sma`, `ema`, `rsi`, `macd`, `bbands` and `roc`.
-- **Indicator outputs.** Decide where to obtain valid keys and declared
-  line order for arbitrary daily indicators. Decide whether to accept the
-  sole valid key explicitly for a single-line indicator. An unknown
-  `output` always requires `400` with a reason.
-- **Scope.** Decide on constant-only trees, explicit daily plus intraday
-  dependencies, daily rules and replay on `EVAL:` symbols, and whether
-  to restrict injection exclusively to `EVAL:` symbols. Any related
-  configuration flags remain open.
-- **API details.** Proposed defaults include 30 days and all detections
-  when `since` is absent. Confirm status codes for successful deletion,
-  inaccessible rules and unavailable replay data, alert retention after
-  deletion, empty batches and groups, duplicate symbols, accepted UTC offsets,
-  and the exact keys in alert `values`.
-- **News.** L8 requires fresh news via the same rules API, once per item.
-  Deduplicate by item, rule and symbol across polling and restart, independently
-  of ordinary Boolean transitions. A top-level `news` condition, its replay
-  policy, initial freshness boundary, item identity and handling of missing
-  publication times remain proposals. Earnings already follow daily `field`
-  semantics.
+See the [open test cases](engine-test-matrix.md#decisions-to-settle-before-fixing-expected-results).
+These details still require agreement.
+
+- **Storage and recovery.** Set retention and recomputation limits, queue
+  sizes, retry horizons and recovery of unjournaled events. Keeping recent
+  history in RAM and all history on disk is under discussion. No 24-hour
+  history limit is agreed. A local rotating journal is one option. Define
+  handling beyond retained history, unresolved repairs, revised candle
+  extrema and conflicting revision metadata.
+- **Timing.** Set the future-minute guard, session data sources, polling
+  schedule, conflicting daily row resolution and budget reset clock.
+- **Indicators.** Verify lookback, initialization and first valid values for
+  all six stream indicators. Confirm parameter validation, provider metadata
+  for arbitrary output keys and order, explicit single-line selectors and
+  comparison tolerance at a zero reference.
+- **API.** Set request limits, symbol normalization and snapshot representation
+  for missing operands. Clarify exceptional field keys and numeric overflow.
+  If keyed retries are added, define key scope, payload equivalence and expiry.
+- **News.** Specify URL normalization, identity conflicts, marker lifetime
+  and the exact fields to expose as item metadata.
 
 [brief]: https://github.com/twelvedata/hackathon-backend/blob/2e3823144cdefe625be24935c35fd06313dd95b6/README.md
 [checks]: https://github.com/twelvedata/hackathon-backend/blob/2e3823144cdefe625be24935c35fd06313dd95b6/evals/README.md
