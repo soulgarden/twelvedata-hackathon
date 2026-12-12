@@ -3,3 +3,5 @@
 .env.*
 !.env.example
 /ai-transcripts/
+/app/engine/controller/api/api.gen.go
+/app/engine/controller/api/api.gen.go.tmp.*

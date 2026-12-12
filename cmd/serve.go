@@ -21,45 +21,63 @@ import (
 	"github.com/soulgarden/twelvedata-hackathon/app/engine/service"
 )
 
+const (
+	engineCommandName   = "engine"
+	serveCommandName    = "serve"
+	serveCommandSummary = "Serve the alert engine HTTP API"
+
+	databaseURLEnv  = "DATABASE_URL"
+	httpAddrEnv     = "HTTP_ADDR"
+	defaultHTTPAddr = "127.0.0.1:18080"
+	tcpNetwork      = "tcp"
+
+	databaseURLRequiredMessage          = databaseURLEnv + " is required"
+	invalidDatabaseConfigMessage        = "invalid database configuration"
+	databaseInitializationFailedMessage = "database initialization failed"
+	cannotListenMessage                 = "cannot listen on " + httpAddrEnv
+	engineListeningMessage              = "engine listening"
+	logAddressKey                       = "address"
+)
+
 func Execute() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	root := &cobra.Command{Use: "engine", SilenceUsage: true, SilenceErrors: true}
+	root := &cobra.Command{Use: engineCommandName, SilenceUsage: true, SilenceErrors: true}
 	root.AddCommand(&cobra.Command{
-		Use: "serve", Short: "Serve the alert engine HTTP API", Args: cobra.NoArgs,
+		Use: serveCommandName, Short: serveCommandSummary, Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return serve(cmd.Context()) },
 	})
 	return root.ExecuteContext(ctx)
 }
 
 func serve(ctx context.Context) error {
-	dsn := os.Getenv("DATABASE_URL")
+	dsn := os.Getenv(databaseURLEnv)
 	if dsn == "" {
-		return errors.New("DATABASE_URL is required")
+		return errors.New(databaseURLRequiredMessage)
 	}
-	addr := os.Getenv("HTTP_ADDR")
+	addr := os.Getenv(httpAddrEnv)
 	if addr == "" {
-		addr = "127.0.0.1:18080"
+		addr = defaultHTTPAddr
 	}
 
 	setup, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	pool, err := pgxpool.New(setup, dsn)
 	if err != nil {
-		return errors.New("invalid database configuration")
+		return errors.New(invalidDatabaseConfigMessage)
 	}
 	defer pool.Close()
 	repo := repository.New(pool)
 	if err := repo.Migrate(setup); err != nil {
-		return errors.New("database initialization failed")
+		return errors.New(databaseInitializationFailedMessage)
 	}
 	cancel()
 
 	gin.SetMode(gin.ReleaseMode)
-	listener, err := net.Listen("tcp", addr)
+	listener, err := net.Listen(tcpNetwork, addr)
 	if err != nil {
-		return errors.New("cannot listen on HTTP_ADDR")
+		return errors.New(cannotListenMessage)
 	}
 	return runHTTP(ctx, listener, controller.New(service.New(repo)))
 }
@@ -70,7 +88,7 @@ func runHTTP(ctx context.Context, listener net.Listener, handler http.Handler) e
 		ReadTimeout: 15 * time.Second, WriteTimeout: 2 * time.Minute,
 		IdleTimeout: 60 * time.Second, MaxHeaderBytes: 64 << 10,
 	}
-	slog.Info("engine listening", "address", listener.Addr().String())
+	slog.Info(engineListeningMessage, logAddressKey, listener.Addr().String())
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
 	select {

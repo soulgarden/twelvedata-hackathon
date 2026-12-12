@@ -3,6 +3,7 @@ export EVAL_DIR BASE_URL STATE_DIR
 
 POSTGRES_PORT ?= 55432
 export POSTGRES_PORT
+LOCAL_DATABASE_URL = postgres://engine:engine@127.0.0.1:$(POSTGRES_PORT)/engine?sslmode=disable
 
 GENERATED_API := app/engine/controller/api/api.gen.go
 generate_api = go tool oapi-codegen -config api/oapi-codegen.yaml api/openapi.yaml
@@ -10,7 +11,7 @@ generate_api = go tool oapi-codegen -config api/oapi-codegen.yaml api/openapi.ya
 # Include the service as soon as its module exists.
 GO_MODULES := tools/contractcheck $(dir $(wildcard go.mod))
 
-.PHONY: help check check-mod check-contract check-fmt check-generated test integration-test lint
+.PHONY: help check check-local check-mod check-contract check-fmt check-generated test integration-test lint
 .PHONY: build run db-up db-down db-status generate check-all check-full eval eval-restart
 
 help:
@@ -22,7 +23,8 @@ help:
 	@echo 'make generate       Regenerate the Go API bindings'
 	@echo 'make integration-test Run Go tests against isolated PostgreSQL (TEST_DATABASE_URL)'
 	@echo
-	@echo 'make check          Run all local checks without a running engine'
+	@echo 'make check          Run offline checks without PostgreSQL or an engine'
+	@echo 'make check-local    Run check, PostgreSQL tests and binary restart smoke after db-up'
 	@echo 'make check-mod      Verify dependencies and require tidy Go module files'
 	@echo 'make check-contract Validate OpenAPI and organizer fixtures (override EVAL_DIR)'
 	@echo 'make check-fmt      Require clean gofmt output'
@@ -40,7 +42,25 @@ help:
 check: check-mod check-contract check-fmt test lint
 ifneq ($(wildcard go.mod),)
 check: check-generated
+check-mod check-fmt test lint: $(GENERATED_API)
 endif
+
+run build integration-test: $(GENERATED_API)
+
+# Restrict the combined check to loopback before any package opens a pool.
+define validate_local
+import os, re, sys
+pattern = r"postgres(?:ql)?://[^/?#@]+@127\.0\.0\.1:[0-9]+/[\w-]+(?:\?sslmode=disable)?"
+if not re.fullmatch(pattern, os.environ["TEST_DATABASE_URL"]):
+    sys.exit("check-local requires a PostgreSQL URL with user, 127.0.0.1, port and database (optional ?sslmode=disable)")
+endef
+
+check-local: export TEST_DATABASE_URL ?= $(LOCAL_DATABASE_URL)
+check-local: export guard = $(validate_local)
+check-local: build
+	@python3 -c "$$guard"
+	@$(MAKE) check
+	@$(MAKE) integration-test ENGINE_SMOKE=1
 
 db-up:
 	docker compose up --detach --wait --wait-timeout 60 postgres
@@ -51,7 +71,7 @@ db-down:
 db-status:
 	docker compose ps --all postgres
 
-run: export DATABASE_URL ?= postgres://engine:engine@127.0.0.1:$(POSTGRES_PORT)/engine?sslmode=disable
+run: export DATABASE_URL ?= $(LOCAL_DATABASE_URL)
 run: export HTTP_ADDR ?= 127.0.0.1:18080
 run:
 	go run . serve
@@ -60,10 +80,16 @@ build:
 	mkdir -p bin
 	go build -o bin/engine .
 
-generate:
-	@set -e; mkdir -p "$(dir $(GENERATED_API))"; \
-	tmp=$$(mktemp "$(GENERATED_API).XXXXXX"); trap 'rm -f "$$tmp"' EXIT; \
-	$(generate_api) > "$$tmp"; chmod 644 "$$tmp"; mv "$$tmp" "$(GENERATED_API)"
+# Use one file target so parallel goals share generation. An explicit generate refreshes it.
+.PHONY: force-generate
+force-generate:
+
+generate check-generated: $(GENERATED_API)
+
+$(GENERATED_API): api/openapi.yaml api/oapi-codegen.yaml go.mod go.sum Makefile $(if $(filter generate,$(MAKECMDGOALS)),force-generate)
+	@set -e; mkdir -p "$(@D)"; \
+	tmp=$$(mktemp "$@.tmp.XXXXXX"); trap 'rm -f "$$tmp"' EXIT; \
+	$(generate_api) > "$$tmp"; chmod 644 "$$tmp"; mv "$$tmp" "$@"
 
 check-generated:
 	@set -e; tmp=$$(mktemp); trap 'rm -f "$$tmp"' EXIT; \
@@ -83,7 +109,7 @@ check-fmt:
 
 test lint integration-test: export CGO_ENABLED = 1
 test:
-	@set -e; for dir in $(GO_MODULES); do (cd "$$dir" && go test -race ./...); done
+	@set -e; for dir in $(GO_MODULES); do (cd "$$dir" && TEST_DATABASE_URL= ENGINE_SMOKE= go test -race ./...); done
 
 integration-test: export TEST_DATABASE_URL ?=
 integration-test:
