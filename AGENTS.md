@@ -5,8 +5,8 @@ Work in this repository. Keep the organizer's checkout and fixtures unchanged.
 
 ## Before changing code
 
-- Read the [official brief](https://github.com/twelvedata/hackathon-backend/blob/a2362a20684c62d310cec9b8fb655de5d6fabbf2/README.md)
-  and [public checks](https://github.com/twelvedata/hackathon-backend/tree/a2362a20684c62d310cec9b8fb655de5d6fabbf2/evals).
+- Read the [official brief](https://github.com/twelvedata/hackathon-backend/blob/2e3823144cdefe625be24935c35fd06313dd95b6/README.md)
+  and [public checks](https://github.com/twelvedata/hackathon-backend/tree/2e3823144cdefe625be24935c35fd06313dd95b6/evals).
   The local reference checkout is `../../twelvedata/hackathon-backend` from this repository root.
   Follow organizer clarifications and the written contract where the public runner is more permissive.
 - Discuss the approach with the user first. Draft a spec when needed and agree on the
@@ -59,20 +59,33 @@ Work in this repository. Keep the organizer's checkout and fixtures unchanged.
   `101` and `105`, including if the engine restarts after `101` or `98`.
 - Stream price is the current tick. Indicators use closed candles. Daily price is the
   close of the latest completed `1day` candle. Price-only rules work on ticks and in daily backtests.
-  Replay in chronological order with prior context for crossings. Keep replay state and
-  alerts isolated from live state. Use each symbol's closed API candles as its trading
-  calendar and align series by date. The public 30-day window uses US trading days for
-  stocks and ETFs and calendar days for crypto and forex.
+  Inspect both sides of every comparison at every depth for dependencies. A `1day` indicator
+  or a `field` selects daily evaluation when there are no intraday indicator operands.
+  Evaluate daily rules for each symbol on every newly closed daily candle.
+- An optional `indicator.output` selects a line by its exact key in the API response's
+  `values`. When omitted, use the first line of any multi-output indicator. For `macd`,
+  the lines are `macd` (default), `macd_signal` and `macd_hist`. For `bbands`, the lines
+  are `upper_band` (default), `middle_band` and `lower_band`.
+- Replay each symbol's closed API candles in chronological order and align series by date.
+  Start armed for the first candle in the requested window. Use pre-window data only
+  for crossing history and indicator warm-up. Keep replay state and alerts isolated
+  from live state. The public 30-day window uses US trading days for stocks and ETFs
+  and calendar days for crypto and forex.
 - Resolve `field` as endpoint plus path, e.g. `earnings.earnings.0.surprise_prc`.
-  Index arrays from zero. Use the same current snapshot for every day of a backtest.
+  Index arrays from zero. Backtests apply one current snapshot to the whole window,
+  so field values may include information published after the candle date.
   A missing path in a successful response makes its comparison false. Never substitute zero.
-  On transient fetch failures such as timeouts or `429`, preserve rule state. Report a failed
-  backtest if required inputs are unavailable.
+- A comparison involving an indicator with too few closed candles is false. If fetching
+  required data fails transiently, for example on a timeout or `429`, skip live evaluation
+  and preserve rule state. Report a failed backtest if required inputs are unavailable.
 - For news, deduplicate by item, rule and symbol across polling and restarts. Apply item
   uniqueness independently of the whole-condition edge used for ordinary rules.
+- The organizer lets participants choose how to handle a rule that uses intraday indicators
+  alongside a `1day` indicator or `field`. Accept it with documented semantics or return
+  `400` with a reason. Evals omit this mix, but review penalizes crashes and silently
+  incorrect results. Returning `400` with an actionable reason is an open project proposal.
 - Agree on open semantics before implementing them and document decisions in OpenAPI or the
-  README. Cover mixed daily and stream contexts, live daily evaluation timing, multi-output
-  indicators and missing candle intervals.
+  README. Missing candle intervals still need a decision.
 
 ## HTTP contract
 
@@ -96,8 +109,8 @@ exact JSON envelopes. The Engine API is public and requires no authentication.
   for compatibility with the runner on older Python versions. Preserve full input precision
   for ordering and event timestamps. Record any runner parse limitation for higher precision.
 - Return `400` for malformed JSON, empty symbols, missing operands, unknown operators or
-  operands and unsupported intervals. Every `400` returns `{"error":"..."}` with an
-  actionable reason. Identify the offending field or tick index.
+  operands, unsupported intervals and unknown indicator outputs. Every `400` returns
+  `{"error":"..."}` with an actionable reason. Identify the offending field or tick index.
 - Deploy `POST /eval/ticks` without authentication. The organizer sends only
   `Content-Type: application/json`. Keep the Twelve Data API key server-side.
 - Route injected ticks through the WebSocket processing pipeline. `EVAL:` symbols use normal
@@ -202,5 +215,5 @@ make eval-restart BASE_URL="$BASE_URL" EVAL_DIR="$EVAL_DIR" STATE_DIR="$STATE_DI
   filenames. Preserve every task session, including delegated reviews and work in both
   checkouts. Export before closing tools that discard history. Remove only secrets and
   personal messages. Keep the archive outside Git. Confirm the upload location with the
-  organizer since the [transcript instructions](https://github.com/twelvedata/hackathon-backend/blob/a2362a20684c62d310cec9b8fb655de5d6fabbf2/ai-transcripts-export.md)
+  organizer since the [transcript instructions](https://github.com/twelvedata/hackathon-backend/blob/2e3823144cdefe625be24935c35fd06313dd95b6/ai-transcripts-export.md)
   still show a placeholder.

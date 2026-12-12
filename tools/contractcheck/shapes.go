@@ -10,16 +10,23 @@ import (
 // Use the same JSON types as encoding/json (including float64 for numbers).
 type object = map[string]any
 
+var indicatorOutputs = map[string][]string{
+	"macd":   {"macd", "macd_signal", "macd_hist"},
+	"bbands": {"upper_band", "middle_band", "lower_band"},
+}
+
+func rule(condition any, symbols ...any) object {
+	if len(symbols) == 0 {
+		symbols = []any{"AAPL"}
+	}
+	return object{"name": "example", "symbols": symbols, "condition": condition}
+}
+
+func compare(left any, op string, right any) object {
+	return object{"left": left, "op": op, "right": right}
+}
+
 func (c *checks) conditions() {
-	rule := func(condition any, symbols ...any) object {
-		if len(symbols) == 0 {
-			symbols = []any{"AAPL"}
-		}
-		return object{"name": "example", "symbols": symbols, "condition": condition}
-	}
-	compare := func(left any, op string, right any) object {
-		return object{"left": left, "op": op, "right": right}
-	}
 	price, zero := object{"price": object{}}, object{"value": 0.0}
 	cmp := compare(price, "gt", zero)
 	for _, op := range []string{"gt", "gte", "lt", "lte", "crosses_above", "crosses_below"} {
@@ -64,12 +71,14 @@ func (c *checks) conditions() {
 		c.shape(c.create, "invalid field "+name, rule(compare(object{"field": name + ".rows.0.value"}, "gt", field)), false)
 		c.shape(c.create, "invalid indicator "+name, rule(compare(object{"indicator": object{"name": name, "interval": "1day"}}, "gt", zero)), false)
 	}
-	for name, output := range map[string]string{"macd": "macd_signal", "bbands": "upper_band"} {
+	for name, outputs := range indicatorOutputs {
 		indicator := object{"name": name, "interval": "5min"}
 		body := rule(compare(object{"indicator": indicator}, "gt", zero))
 		c.shape(c.create, name+" default output", body, true)
-		indicator["output"] = output
-		c.shape(c.create, name+" selected output", body, true)
+		for _, output := range outputs {
+			indicator["output"] = output
+			c.shape(c.create, name+" output "+output, body, true)
+		}
 		for _, bad := range []any{1.0, object{}, nil, " "} {
 			indicator["output"] = bad
 			c.shape(c.create, fmt.Sprintf("%s invalid output %v", name, bad), body, false)

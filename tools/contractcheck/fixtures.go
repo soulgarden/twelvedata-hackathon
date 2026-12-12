@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
+
+	"github.com/getkin/kin-openapi/openapi3"
 )
 
 type publicCase struct {
@@ -71,38 +74,118 @@ func (c *checks) readme(path string) error {
 	if err != nil {
 		return fmt.Errorf("read organizer README (expected beside EVAL_DIR): %w", err)
 	}
-	// The organizer publishes these JSON blocks in contract order.
-	blocks := regexp.MustCompile("(?s)```json\\s*\n(.*?)\n```").FindAllSubmatch(data, -1)
-	names := []string{"rule", "ticks", "accepted", "error", "alerts", "rules", "backtest"}
-	if len(blocks) != len(names) {
-		return fmt.Errorf("%s: expected JSON examples %v, found %d blocks", path, names, len(blocks))
-	}
-	examples := make(map[string]object)
-	for i, name := range names {
-		var value object
-		if err := json.Unmarshal(blocks[i][1], &value); err != nil {
-			return fmt.Errorf("%s: %s: %w", path, name, err)
-		}
-		examples[name] = value
+	examples, err := readmeExamples(data)
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
 	}
 	// Only the list illustration uses {} as shorthand for the original
-	// condition. Keep validating the actual definition on create and list.
-	if rules, ok := examples["rules"]["rules"].([]any); ok && len(rules) > 0 {
-		rule, _ := rules[0].(object)
-		if condition, ok := rule["condition"].(object); ok && len(condition) == 0 {
-			rule["condition"] = examples["rule"]["condition"]
+	// condition. Resolve it after collecting the examples in any order.
+	for _, list := range examples["rules"] {
+		if rules, ok := list["rules"].([]any); ok && len(rules) > 0 {
+			rule, _ := rules[0].(object)
+			if condition, ok := rule["condition"].(object); ok && len(condition) == 0 && rule["name"] == "..." {
+				rule["condition"] = examples["rule"][0]["condition"]
+			}
 		}
 	}
-	c.shape(c.create, "README rule", examples["rule"], true)
-	c.shape(c.ticks, "README ticks", examples["ticks"], true)
-	c.shape(c.accepted, "README accepted", examples["accepted"], true)
-	c.shape(c.list, "README rules", examples["rules"], true)
-	c.shape(c.alerts, "README alerts", examples["alerts"], true)
-	c.shape(c.backtest, "README backtest", examples["backtest"], true)
+	for kind, schema := range map[string]*openapi3.Schema{
+		"rule": c.create, "ticks": c.ticks, "accepted": c.accepted, "created": c.created,
+		"rules": c.list, "alerts": c.alerts, "backtest": c.backtest,
+	} {
+		for _, value := range examples[kind] {
+			c.shape(schema, "README "+kind, value, true)
+		}
+	}
+	for _, value := range examples["empty alerts"] {
+		c.shape(c.alerts, "README empty alerts", value, true)
+		c.shape(c.backtest, "README empty backtest", value, true)
+	}
+	for _, operand := range examples["operand"] {
+		c.readmeOperand(operand)
+	}
 	for route, schema := range c.errors {
-		c.shape(schema, route+" README 400", examples["error"], true)
+		for _, value := range examples["error"] {
+			c.shape(schema, route+" README 400", value, true)
+		}
 		c.shape(schema, route+" missing error", object{"message": "reason"}, false)
 		c.shape(schema, route+" numeric error", object{"error": 5.0}, false)
 	}
 	return nil
+}
+
+func readmeExamples(data []byte) (map[string][]object, error) {
+	fence := regexp.MustCompile("(?ms)^```json[ \t]*\r?\n(.*?)(^```[ \t]*\r?$|\\z)")
+	examples := make(map[string][]object)
+	for i, block := range fence.FindAllSubmatch(data, -1) {
+		if len(block[2]) == 0 {
+			return nil, fmt.Errorf("unclosed JSON block %d", i+1)
+		}
+		var value object
+		if err := json.Unmarshal(block[1], &value); err != nil {
+			return nil, fmt.Errorf("JSON block %d: %w", i+1, err)
+		}
+		kind := exampleKind(value)
+		if kind == "" {
+			return nil, fmt.Errorf("unrecognized JSON block %d", i+1)
+		}
+		examples[kind] = append(examples[kind], value)
+	}
+	for _, kind := range []string{"rule", "ticks", "accepted", "error", "alerts", "rules", "backtest"} {
+		if len(examples[kind]) == 0 {
+			return nil, fmt.Errorf("missing %s example", kind)
+		}
+	}
+	return examples, nil
+}
+
+func exampleKind(value object) string {
+	if _, ok := value["condition"]; ok {
+		return "rule"
+	}
+	if len(value) != 1 {
+		return ""
+	}
+	for key := range value {
+		switch key {
+		case "ticks", "accepted", "error", "rules":
+			return key
+		case "rule_id":
+			return "created"
+		case "indicator", "price", "value", "field":
+			return "operand"
+		case "alerts":
+			rows, ok := value[key].([]any)
+			if !ok {
+				return ""
+			}
+			if len(rows) == 0 {
+				return "empty alerts"
+			}
+			first, _ := rows[0].(object)
+			if _, ok := first["alert_id"]; ok {
+				return "alerts"
+			}
+			return "backtest"
+		}
+	}
+	return ""
+}
+
+func (c *checks) readmeOperand(operand object) {
+	label := "README operand"
+	indicator, _ := operand["indicator"].(object)
+	if indicator != nil {
+		label = fmt.Sprintf("README indicator name=%#v interval=%#v output=%#v",
+			indicator["name"], indicator["interval"], indicator["output"])
+	}
+	body := rule(compare(operand, "gt", object{"value": 0.0}))
+	c.shape(c.create, label, body, true)
+
+	// OpenAPI keeps output open for other daily indicators. The brief
+	// explicitly enumerates the available lines for these two.
+	name, _ := indicator["name"].(string)
+	output, selected := indicator["output"].(string)
+	if lines, known := indicatorOutputs[name]; known && selected && !slices.Contains(lines, output) {
+		c.fail(label, fmt.Sprintf("unknown %s output %q", name, output))
+	}
 }
