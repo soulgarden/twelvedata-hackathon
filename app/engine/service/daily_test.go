@@ -156,6 +156,65 @@ func (s *scheduledStore) SaveDaily(_ context.Context, id, symbol string, checks 
 	return nil
 }
 
+func TestDailyChecksBoundaries(t *testing.T) {
+	c, err := compile([]byte(crossing))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bars := sessions(99, 100, 101, 98, 102)
+	now := bars[3].ClosedAt
+	want := []engine.DailyCheck{
+		{Date: bars[2].Date, ClosedAt: bars[2].ClosedAt, Matched: true,
+			Values: map[string]any{"condition.left": 101.0, "condition.right": 100.0}},
+		{Date: bars[3].Date, ClosedAt: now},
+	}
+	for _, tc := range []struct {
+		name, cursor string
+		createdAt    time.Time
+	}{
+		{"activation", "", bars[1].ClosedAt},
+		{"cursor", bars[1].Date, bars[0].ClosedAt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := c.root.dailyChecks(t.Context(), bars, tc.cursor, tc.createdAt, now)
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("got %+v, %v, want %+v", got, err, want)
+			}
+		})
+	}
+	// A live source may skip the fetch entirely between closes.
+	for _, history := range [][]engine.DailyBar{nil, bars} {
+		got, err := c.root.dailyChecks(t.Context(), history, bars[3].Date, bars[0].ClosedAt, now)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("unexpected checks between closes: %+v, %v", got, err)
+		}
+	}
+}
+
+func TestDailyChecksFailures(t *testing.T) {
+	c, err := compile([]byte(threshold))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bars := sessions(101, 102, 103)
+	now := bars[2].ClosedAt
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if got, err := c.root.dailyChecks(ctx, bars, "", time.Time{}, now); got != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled: %+v, %v", got, err)
+	}
+	gap := []engine.DailyBar{bars[0], bars[2]}
+	if got, err := c.root.dailyChecks(t.Context(), gap, bars[1].Date, time.Time{}, now); got != nil || !errors.Is(err, engine.ErrUnavailable) {
+		t.Fatalf("missing cursor: %+v, %v", got, err)
+	}
+	for _, closeTime := range []time.Time{{}, bars[0].ClosedAt, bars[1].ClosedAt} {
+		bars[2].ClosedAt = closeTime
+		if got, err := c.root.dailyChecks(t.Context(), bars, "", time.Time{}, now); got != nil || !errors.Is(err, engine.ErrUnavailable) {
+			t.Fatalf("invalid close %v returned partial checks: %+v, %v", closeTime, got, err)
+		}
+	}
+}
+
 func TestDailyPollCatchUp(t *testing.T) {
 	const raw = `{"left":{"price":{}},"op":"crosses_above","right":{"indicator":{"name":"atr","interval":"1day","time_period":20}}}`
 	bars := sessions(99, 101, 103, 98, 104, 99, 105)

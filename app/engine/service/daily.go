@@ -95,7 +95,7 @@ func (s *Service) replay(ctx context.Context, c *condition, symbols []string, da
 
 const (
 	dailyPollInterval = time.Minute
-	dailyPollFailure  = "daily evaluation incomplete, retrying on next poll"
+	dailyPollFailure  = "daily evaluation incomplete"
 )
 
 // RunDaily polls immediately on startup, then repeats until cancellation.
@@ -173,14 +173,27 @@ func (s *Service) catchUp(ctx context.Context, store dailyStore, rule engine.Sch
 	if err != nil {
 		return err
 	}
+	checks, err := c.root.dailyChecks(ctx, bars, cursor, rule.CreatedAt, now)
+	if err != nil {
+		return err
+	}
+	if len(checks) == 0 {
+		return nil
+	}
+	return store.SaveDaily(ctx, rule.ID, symbol, checks)
+}
+
+// Keep the full history for crossings, even when the previous close is
+// excluded by activation or the cursor.
+func (e *expression) dailyChecks(ctx context.Context, bars []engine.DailyBar, cursor string, createdAt, now time.Time) ([]engine.DailyCheck, error) {
 	var checks []engine.DailyCheck
 	foundCursor := cursor == ""
 	for i, bar := range bars {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		if bar.ClosedAt.IsZero() || i > 0 && !bar.ClosedAt.After(bars[i-1].ClosedAt) {
-			return engine.ErrUnavailable
+			return nil, engine.ErrUnavailable
 		}
 		if bar.ClosedAt.After(now) {
 			break
@@ -192,20 +205,17 @@ func (s *Service) catchUp(ctx context.Context, store dailyStore, rule engine.Sch
 		// If we have committed a close before, the fetched history must
 		// overlap it. A truncated page could hide a crossing or a rearm.
 		if !foundCursor {
-			return engine.ErrUnavailable
+			return nil, engine.ErrUnavailable
 		}
-		if !bar.ClosedAt.After(rule.CreatedAt) {
+		if !bar.ClosedAt.After(createdAt) {
 			continue
 		}
-		obs, matched := c.root.matchDaily(bars, i)
+		obs, matched := e.matchDaily(bars, i)
 		check := engine.DailyCheck{Date: bar.Date, ClosedAt: bar.ClosedAt, Matched: matched}
 		if matched {
-			check.Values = c.root.snapshot(obs)
+			check.Values = e.snapshot(obs)
 		}
 		checks = append(checks, check)
 	}
-	if len(checks) == 0 {
-		return nil
-	}
-	return store.SaveDaily(ctx, rule.ID, symbol, checks)
+	return checks, nil
 }
