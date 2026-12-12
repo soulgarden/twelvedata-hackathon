@@ -7,12 +7,14 @@ LOCAL_DATABASE_URL = postgres://engine:engine@127.0.0.1:$(POSTGRES_PORT)/engine?
 
 GENERATED_API := app/engine/controller/api/api.gen.go
 generate_api = go tool oapi-codegen -config api/oapi-codegen.yaml api/openapi.yaml
+CHART := helm/twelvedata-hackathon
 
 # Include the service as soon as its module exists.
 GO_MODULES := tools/contractcheck $(dir $(wildcard go.mod))
 
 .PHONY: help check check-local check-mod check-contract check-fmt check-generated test integration-test lint
 .PHONY: build run db-up db-down db-status generate check-all check-full eval eval-restart
+.PHONY: image helm-lint helm-template check-helm
 
 help:
 	@echo 'make db-up          Start local PostgreSQL and wait for readiness'
@@ -20,10 +22,14 @@ help:
 	@echo 'make db-down        Stop local PostgreSQL and keep its data'
 	@echo 'make run            Run the engine using HTTP_ADDR and DATABASE_URL'
 	@echo 'make build          Build bin/engine'
+	@echo 'make image          Build twelvedata-hackathon:local for linux/amd64'
+	@echo 'make helm-lint      Lint the Helm chart in strict mode'
+	@echo 'make helm-template  Print local manifests for twelvedata-hackathon in example'
 	@echo 'make generate       Regenerate the Go API bindings'
 	@echo 'make integration-test Run Go tests against isolated PostgreSQL (TEST_DATABASE_URL)'
 	@echo
-	@echo 'make check          Run offline checks without PostgreSQL or an engine'
+	@echo 'make check          Run offline Go, contract and Helm checks'
+	@echo 'make check-helm     Lint and test rendered manifests offline (Helm, yq v4, Python 3)'
 	@echo 'make check-local    Run check, PostgreSQL tests and binary restart smoke after db-up'
 	@echo 'make check-mod      Verify dependencies and require tidy Go module files'
 	@echo 'make check-contract Validate OpenAPI and organizer fixtures (override EVAL_DIR)'
@@ -39,7 +45,7 @@ help:
 	@echo 'make eval           Run the public suite and save stream state'
 	@echo 'make eval-restart   Check the same engine immediately after a manual restart'
 
-check: check-mod check-contract check-fmt test lint
+check: check-mod check-contract check-fmt test lint check-helm
 ifneq ($(wildcard go.mod),)
 check: check-generated
 check-mod check-fmt test lint: $(GENERATED_API)
@@ -79,6 +85,18 @@ run:
 build:
 	mkdir -p bin
 	go build -o bin/engine .
+
+image:
+	docker build --platform linux/amd64 -t twelvedata-hackathon:local .
+
+helm-lint:
+	helm lint --strict $(CHART)
+
+helm-template:
+	@helm template twelvedata-hackathon $(CHART) --namespace example
+
+check-helm: helm-lint
+	@python3 tools/helmcheck/check.py $(CHART)
 
 # Use one file target so parallel goals share generation. An explicit generate refreshes it.
 .PHONY: force-generate

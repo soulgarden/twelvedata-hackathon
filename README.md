@@ -30,6 +30,13 @@ Make generates the ignored Go API bindings as needed for `run`, `build`, `test`,
 [generator config](api/oapi-codegen.yaml) and Go module files. On a fresh
 clone run `make generate` before invoking Go commands directly.
 
+## Container and Kubernetes
+
+`make image` builds `twelvedata-hackathon:local` for Linux amd64.
+`make helm-template` prints the planned release in namespace `example`.
+See [Run locally with Docker](docs/deployment.md).
+The public URL `hackathon.soulgarden.pro` is unverified.
+
 ## Trigger a crossing
 
 Use curl and Python 3 in another terminal. Each run uses a fresh user and symbol because
@@ -92,14 +99,15 @@ emits nothing. The last response contains one alert triggered at
 ## Verify
 
 Checks also require a C compiler for the race detector, `golangci-lint`,
-Python 3.8+ and the organizer's [public checks](https://github.com/twelvedata/hackathon-backend/tree/2e3823144cdefe625be24935c35fd06313dd95b6/evals).
+Python 3.8+, Helm, Mike Farah's `yq` v4 and the organizer's [public checks](https://github.com/twelvedata/hackathon-backend/tree/2e3823144cdefe625be24935c35fd06313dd95b6/evals).
 `EVAL_DIR` defaults to `../../twelvedata/hackathon-backend/evals`. Export it
 if your organizer checkout lives elsewhere.
 
 | Command | Scope |
 | --- | --- |
 | `make generate` | Regenerate strict Gin bindings and types after editing OpenAPI. |
-| `make check` | Check Go modules, contract and fixtures, generated code, formatting, race tests and lint without a running database or engine. |
+| `make check-helm` | Run strict Helm lint and test rendered manifests locally. |
+| `make check` | Check Go modules, contract and fixtures, generated code, formatting, race tests, lint and Helm without a running database, engine or cluster. |
 | `make check-local` | After `make db-up`, build the binary, run `check`, then PostgreSQL integration tests and a [restart smoke test](smoke_test.go) in temporary schemas. |
 
 Keep Compose running during `make check-local`. The target uses the Compose
@@ -111,10 +119,11 @@ across the first restart and the saved rule, unchanged alert and absence of
 a duplicate at 102 across the second. It then verifies graceful shutdown via
 `SIGTERM`.
 
-**Earlier local result.** `make check-local` passed on a pre-commit Go 1.27.3 build
-with SHA-256 `390351ef9660f7fb2aa8e2360ab88e9b8d31a96032161ed192c80768f7e91268`.
-Reachability passed 1/1, validation 8/8 and CRUD 5/5. Both restarts and
-graceful shutdown passed. Race tests passed and lint reported no issues.
+**Local result before Helm.** `make check-local` passed from a clean Git archive
+of `9f7998e` with Go 1.27.3 on darwin/arm64. Static checks covered 29 public
+cases. The organizer subset passed 14/14 (reachability 1/1, validation 8/8,
+CRUD 5/5). Both `SIGKILL` restarts, `SIGTERM` shutdown and race tests passed.
+Lint reported no issues.
 
 `make check-full` targets a separately running test service. It creates real
 rules and runs the full public suite, including daily and live stream checks.

@@ -1,0 +1,14 @@
+**
+!go.mod
+!go.sum
+!Makefile
+!api/oapi-codegen.yaml
+!api/openapi.yaml
+!main.go
+!cmd/**/*.go
+!app/**/*.go
+!app/**/*.sql
+**/*_test.go
+**/testdata/
+app/engine/repository/repotest/
+app/engine/controller/api/api.gen.go
