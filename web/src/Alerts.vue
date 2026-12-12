@@ -121,14 +121,14 @@ watch(() => selected.value?.alert.alert_id, (id, previous) => {
             </button>
           </div>
           <div class="meta"><b>{{ selected.name }}</b><span class="mono">{{ selected.context ? selected.alert.alert_id : selected.alert.rule_id }}</span></div>
-          <div v-if="selected.context" class="times">
+          <div class="times">
             <div v-for="key in ['triggered_at', 'detected_at']" :key="key">
               <span class="label">{{ key === 'triggered_at' ? 'Triggered' : 'Detected' }}</span>
               <time :datetime="selected.alert[key]">
                 <strong>{{ clock(selected.alert[key]) }}</strong>
                 {{ selected.alert[key].slice(0, 10) }} UTC
               </time>
-              <span v-if="key === 'triggered_at'">{{ selected.source }}</span>
+              <span v-if="key === 'triggered_at' && selected.source">{{ selected.source }}</span>
               <span v-else-if="selected.gap">{{ selected.gap }} engine time</span>
             </div>
           </div>
