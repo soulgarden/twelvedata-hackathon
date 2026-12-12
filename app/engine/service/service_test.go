@@ -201,11 +201,32 @@ func TestClockAndSymbols(t *testing.T) {
 	}
 }
 
+func TestBacktestDaysRange(t *testing.T) {
+	var requested []int
+	s := NewWithDaily(replayRule(threshold, "A"), historyFunc(func(_ context.Context, _ string, days int, _ map[string]engine.IndicatorRequest) ([]engine.DailyBar, error) {
+		requested = append(requested, days)
+		return sessions(101), nil
+	}))
+	for _, days := range []int{0, -1, 4997, 5000} {
+		_, err := s.Backtest(t.Context(), "u", "r", days)
+		assertInvalid(t, err, "days", "1 and 4996")
+	}
+	if len(requested) != 0 {
+		t.Fatalf("invalid days reached history source: %v", requested)
+	}
+	for _, days := range []int{1, 4996} {
+		if _, err := s.Backtest(t.Context(), "u", "r", days); err != nil {
+			t.Fatalf("days=%d: %v", days, err)
+		}
+	}
+	if !reflect.DeepEqual(requested, []int{1, 4996}) {
+		t.Fatalf("history requests: %v", requested)
+	}
+}
+
 func TestBacktestEligibility(t *testing.T) {
 	store := &ruleStore{user: "u", rule: engine.Rule{ID: "r", Symbols: []string{"A"}}}
 	s := New(store)
-	_, err := s.Backtest(t.Context(), "u", "r", 0)
-	assertInvalid(t, err, "days")
 	if _, err := s.Backtest(t.Context(), "other", "r", 30); !errors.Is(err, engine.ErrNotFound) {
 		t.Fatal(err)
 	}
@@ -216,7 +237,7 @@ func TestBacktestEligibility(t *testing.T) {
 		}
 	}
 	store.rule.Condition = []byte(news)
-	_, err = s.Backtest(t.Context(), "u", "r", 1)
+	_, err := s.Backtest(t.Context(), "u", "r", 1)
 	assertInvalid(t, err, "condition.news")
 	store.rule.Condition = []byte(stream)
 	_, err = s.Backtest(t.Context(), "u", "r", 1)

@@ -215,16 +215,62 @@ func TestInputChecksBeforeStorage(t *testing.T) {
 	}
 }
 
-func TestIndicatorBlocksWholeBatch(t *testing.T) {
-	store := batchWith(threshold)
-	store.states[b] = &engine.StreamState{Rules: []engine.ActiveRule{active("2", `{"any":[`+threshold+`,`+stream+`]}`)}}
-	err := New(store).Submit(t.Context(), []engine.Tick{tick(a, 101, start), tick(b, 102, start)})
-	if !errors.Is(err, engine.ErrUnavailable) || len(store.alerts) != 0 || store.states[a].Last != nil || store.states[b].Last != nil {
-		t.Fatalf("expected complete rollback, got %v, %+v", err, store.states)
+const intradaySMA = `{"left":{"indicator":{"name":"sma","interval":"1min"}},"op":"gt","right":{"value":1}}`
+
+func TestInjectedIntradayRulesDoNotBlockPrices(t *testing.T) {
+	sma := active("sma", intradaySMA)
+	sma.Latched = true
+	mixed := active("mixed", `{"any":[`+threshold+`,`+stream+`]}`)
+	mixed.UserID = sma.UserID
+	price := active("price", threshold)
+	cross := active("cross", crossing)
+	cross.UserID = price.UserID
+	store := &batchStore{states: map[string]*engine.StreamState{
+		a: {Rules: []engine.ActiveRule{sma, price, mixed, cross}},
+		b: {Rules: []engine.ActiveRule{price}},
+	}}
+
+	submit(t, store, tick(a, 99, start), tick(b, 102, start), tick(a, 101, next))
+	if len(store.alerts) != 3 {
+		t.Fatalf("unexpected alerts: %+v", store.alerts)
 	}
-	submit(t, store, tick(a, 101, start))
-	if len(store.alerts) != 1 {
-		t.Fatal("unaffected symbol should proceed independently")
+	for i, want := range []struct{ symbol, id string }{{b, price.ID}, {a, price.ID}, {a, cross.ID}} {
+		got := store.alerts[i]
+		if got.UserID != price.UserID || got.Symbol != want.symbol || got.RuleID != want.id {
+			t.Fatalf("alert %d: %+v", i, got)
+		}
+	}
+	// A true price branch of any must not activate an incomplete rule.
+	submit(t, store, tick(a, 103, next), tick(b, 104, next))
+	rules := store.states[a].Rules
+	if len(store.alerts) != 3 || !reflect.DeepEqual(rules[0], sma) || !reflect.DeepEqual(rules[2], mixed) ||
+		!rules[1].Latched || rules[3].Latched || !store.states[b].Rules[0].Latched {
+		t.Fatalf("unexpected latches or duplicate alerts: %+v, %+v", rules, store.alerts)
+	}
+}
+
+func TestInjectedIndicatorOnlyKeepsHistoryAndPredecessor(t *testing.T) {
+	store := batchWith(intradaySMA)
+	history := []engine.Tick{tick(a, 101, start), tick(a, 99, next)}
+	submit(t, store, history...)
+	state := store.states[a]
+	if len(store.alerts) != 0 || state.Rules[0].Latched || !slices.Equal(state.Observations, history) ||
+		state.Last == nil || *state.Last != history[1] {
+		t.Fatalf("indicator-only state: %+v, alerts: %+v", state, store.alerts)
+	}
+
+	state.Rules = append(state.Rules, active("cross", crossing))
+	store.states[b] = &engine.StreamState{Rules: []engine.ActiveRule{active("price", threshold)}}
+	err := New(store).Submit(t.Context(), []engine.Tick{tick(b, 102, next), tick(a, 101, start)})
+	assertInvalid(t, err, "ticks[1].timestamp")
+	if len(store.alerts) != 0 || store.states[b].Last != nil || store.states[b].Rules[0].Latched ||
+		!slices.Equal(store.states[a].Observations, history) || *store.states[a].Last != history[1] {
+		t.Fatal("timestamp regression changed committed state")
+	}
+
+	submit(t, store, tick(a, 103, next))
+	if len(store.alerts) != 1 || store.alerts[0].RuleID != "cross" || store.alerts[0].Values["condition.left"] != 103.0 {
+		t.Fatalf("expected only the new crossing from 99 to 103: %+v", store.alerts)
 	}
 }
 
@@ -302,7 +348,7 @@ func TestInjectedLegacyDoesNotMaskOtherFailures(t *testing.T) {
 	for _, raw := range []string{
 		`{"left":`, strings.Replace(threshold, "gt", "unknown", 1),
 		indicator(`"name":"sma","interval":"1min","time_period":false`),
-		stream,
+		daily, news, field,
 	} {
 		store := batchWith(threshold)
 		old := indicator(`"name":"sma","interval":"1min","old":1`)

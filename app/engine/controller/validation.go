@@ -19,6 +19,7 @@ import (
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/gin-gonic/gin"
 
+	"github.com/soulgarden/twelvedata-hackathon/app/engine"
 	"github.com/soulgarden/twelvedata-hackathon/app/engine/controller/api"
 )
 
@@ -102,7 +103,7 @@ func checkQuery(route, raw string) error {
 		noQuery      = "query: this operation accepts no query parameters"
 		unknownQuery = "query: only %s is allowed"
 		invalidCount = "%s: expected exactly one nonempty value"
-		invalidDays  = days + ": expected a positive integer"
+		invalidDays  = days + ": expected an integer between 1 and %d"
 	)
 	query, err := url.ParseQuery(raw)
 	if err != nil {
@@ -129,8 +130,8 @@ func checkQuery(route, raw string) error {
 	}
 	if key == days {
 		n, err := strconv.ParseUint(values[0], 10, strconv.IntSize-1)
-		if err != nil || n == 0 {
-			return errors.New(invalidDays)
+		if err != nil || n == 0 || n > engine.MaxBacktestDays {
+			return fmt.Errorf(invalidDays, engine.MaxBacktestDays)
 		}
 	}
 	return nil

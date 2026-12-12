@@ -106,9 +106,8 @@ func newPlan(symbol string, days int, indicators map[string]engine.IndicatorRequ
 	if err := validateSymbol(symbol); err != nil {
 		return plan{}, err
 	}
-	const maxDays = maxOutputSize - openRowMargin - indicatorRowMargin - 1
-	if days < 1 || days > maxDays {
-		return plan{}, reasonError(ErrInvalidRequest, fmt.Sprintf("days must be between 1 and %d", maxDays))
+	if days < 1 || days > engine.MaxBacktestDays {
+		return plan{}, reasonError(ErrInvalidRequest, fmt.Sprintf("days must be between 1 and %d", engine.MaxBacktestDays))
 	}
 	size := days + 1 + openRowMargin
 	calls, err := groupIndicators(symbol, size+indicatorRowMargin, indicators)

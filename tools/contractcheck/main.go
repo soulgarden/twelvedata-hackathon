@@ -191,6 +191,8 @@ func (c *checks) routes(doc *openapi3.T) {
 	c.days = query(backtestPath, "days")
 	c.shape(c.days, "fractional days", 3.5, false)
 	c.shape(c.days, "nonpositive days", 0.0, false)
+	c.shape(c.days, "maximum days", 4996.0, true)
+	c.shape(c.days, "excessive days", 4997.0, false)
 	for code := range operation("DELETE", rulePath).Responses {
 		if strings.HasPrefix(code, "2") && len(code) == 3 {
 			return

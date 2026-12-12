@@ -341,11 +341,14 @@ paths:
         - name: days
           in: query
           description: |
-            Positive number of closed trading days per symbol. Defaults to 30
-            when omitted. Repeated, blank or malformed values return 400.
+            Number of closed trading days per symbol, from 1 to 4996 inclusive.
+            Defaults to 30 when omitted. Repeated, blank, malformed or
+            out-of-range values return 400. For an out-of-range value,
+            the error names days and gives the allowed range.
           schema:
             type: integer
             minimum: 1
+            maximum: 4996
             default: 30
           example: 30
       responses:
@@ -388,10 +391,14 @@ paths:
         This endpoint is public and requires no authentication. Send JSON with
         Content-Type set to application/json. No other request headers are required.
         EVAL: symbols receive only injected ticks and start without historical
-        data, WebSocket subscriptions or REST warm-up. In the shared stream
-        pipeline, their input timestamps drive candle boundaries and evaluation.
-        Skip empty intervals. The first tick in a later interval closes the
-        last populated candle and updates indicators before checking that tick.
+        data, WebSocket subscriptions or REST warm-up. The shared stream
+        pipeline records prices and evaluates price-only rules on each tick.
+
+        Intraday indicators are not yet available (L4). The engine skips
+        the entire rule if it requires an unavailable intraday indicator,
+        preserving that rule's state. This does not block other rules on
+        the same symbol or cause a 503 response. Prices, rule state changes
+        and alerts commit atomically for the whole batch.
 
         Serialize validation and processing per symbol across concurrent
         requests. Accept only EVAL: symbols. Compare timestamps as instants
@@ -417,7 +424,7 @@ paths:
       responses:
         '200':
           description: |
-            All ticks have been evaluated and committed. Their alerts are
+            All ticks have been committed. Alerts from evaluated rules are
             immediately readable. The accepted count equals the batch size.
           content:
             application/json:

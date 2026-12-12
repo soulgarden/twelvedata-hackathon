@@ -29,7 +29,7 @@ const (
 	invalidFormat        = "%w: %s"
 	reasonRealSymbols    = "symbols[%d]: %s do not support %q"
 	reasonSince          = "since: expected an RFC 3339 timestamp with a time zone"
-	reasonDays           = "days: expected a positive integer"
+	reasonDays           = "days: expected an integer between 1 and %d"
 	reasonNewsReplay     = "condition.news: news rules do not support backtests"
 	reasonIntradayReplay = "%s: backtests require the 1day interval"
 )
@@ -90,8 +90,8 @@ func (s *Service) Alerts(ctx context.Context, userID, since string) ([]engine.Al
 }
 
 func (s *Service) Backtest(ctx context.Context, userID, ruleID string, days int) ([]engine.BacktestAlert, error) {
-	if validate.Var(days, positiveTag) != nil {
-		return nil, invalid(reasonDays)
+	if validate.Var(days, positiveTag) != nil || days > engine.MaxBacktestDays {
+		return nil, invalid(reasonDays, engine.MaxBacktestDays)
 	}
 	rule, err := s.store.Get(ctx, userID, ruleID)
 	if err != nil {

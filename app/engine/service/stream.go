@@ -110,12 +110,13 @@ func prepare(ctx context.Context, symbols []string, states map[string]*engine.St
 					if _, legacy := errors.AsType[indicatorError](err); !legacy {
 						return nil, engine.ErrUnavailable
 					}
-					// Cache a nil slot so positions still match state.Rules.
-				case !condition.priceOnly():
-					return nil, fmt.Errorf(reasonUnavailableInputs, engine.ErrUnavailable)
-				default:
+				case condition.priceOnly():
 					expr = condition.root
+				case condition.intraday == "":
+					return nil, fmt.Errorf(reasonUnavailableInputs, engine.ErrUnavailable)
 				}
+				// Keep a nil slot for legacy and intraday rules. Skip the
+				// entire tree until its inputs are available, even under any.
 				compiled[key] = expr
 			}
 			bySymbol[symbol] = append(bySymbol[symbol], expr)

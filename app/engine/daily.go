@@ -5,6 +5,10 @@ import (
 	"time"
 )
 
+// MaxBacktestDays reserves four of the provider's 5000 rows for the crossing
+// predecessor, open or settling sessions and indicator alignment.
+const MaxBacktestDays = 4996
+
 // IndicatorRequest separates the selected result line from provider parameters.
 type IndicatorRequest struct {
 	Name, Output string

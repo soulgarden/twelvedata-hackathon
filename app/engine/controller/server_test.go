@@ -272,6 +272,24 @@ func TestQueryParametersAreOperationSpecific(t *testing.T) {
 	}
 }
 
+func TestBacktestDaysRange(t *testing.T) {
+	s := new(stub)
+	h := New(s)
+	for _, days := range []string{"0", "-1", "4997", "5000"} {
+		reason := request(t, h, "GET", backtest+"?days="+days, "", 400)
+		if !strings.Contains(reason, "days") || !strings.Contains(reason, "1 and 4996") {
+			t.Errorf("days=%s: %s", days, reason)
+		}
+	}
+	if s.owner != "" {
+		t.Fatal("invalid days reached the service")
+	}
+	request(t, h, "GET", backtest+"?days=4996", "", 200)
+	if s.days != 4996 {
+		t.Fatalf("got %d days", s.days)
+	}
+}
+
 func TestQueryAndErrors(t *testing.T) {
 	s := new(stub)
 	h := New(s)
@@ -292,7 +310,7 @@ func TestQueryAndErrors(t *testing.T) {
 	if body := request(t, h, "GET", backtest, "", 200); body != `{"alerts":[{"symbol":"MSFT","triggered_at":"2026-12-11","values":{"condition.left":460}}]}` {
 		t.Fatal(body)
 	}
-	for _, q := range []string{"days", "days=", "days=1&days=2", "days=0", "days=-1", "days=1.5", "days=xyz", "days=%xy"} {
+	for _, q := range []string{"days", "days=", "days=1&days=2", "days=1.5", "days=xyz", "days=%xy"} {
 		request(t, h, "GET", backtest+"?"+q, "", 400)
 	}
 	for _, q := range []string{"since", "since=", "since=%20", "since=x&since=y"} {
