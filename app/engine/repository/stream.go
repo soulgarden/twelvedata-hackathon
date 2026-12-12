@@ -2,17 +2,35 @@ package repository
 
 import (
 	"context"
+	_ "embed"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/soulgarden/twelvedata-hackathon/app/engine"
 )
 
+var (
+	//go:embed queries/load_ticks.sql
+	loadTicksSQL string
+
+	//go:embed queries/load_rules.sql
+	loadRulesSQL string
+
+	//go:embed queries/save_ticks.sql
+	saveTicksSQL string
+
+	//go:embed queries/save_latches.sql
+	saveLatchesSQL string
+)
+
 type ruleSymbol struct {
 	ruleID, symbol string
 }
 
-const alertBatchSize = 256
+const (
+	alertBatchSize = 256
+	symbolColumn   = "symbol"
+)
 
 func (s *Store) Process(ctx context.Context, symbols []string, apply func(map[string]*engine.StreamState, func(engine.Alert) error) error) error {
 	return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
@@ -64,8 +82,7 @@ func (s *Store) Process(ctx context.Context, symbols []string, apply func(map[st
 }
 
 func loadTicks(ctx context.Context, tx pgx.Tx, symbols []string, states map[string]*engine.StreamState) error {
-	rows, err := tx.Query(ctx, `
-		SELECT symbol, price, tick_at FROM engine_last_ticks WHERE symbol = ANY($1)`, symbols)
+	rows, err := tx.Query(ctx, loadTicksSQL, symbols)
 	if err != nil {
 		return err
 	}
@@ -82,12 +99,7 @@ func loadTicks(ctx context.Context, tx pgx.Tx, symbols []string, states map[stri
 
 func loadRules(ctx context.Context, tx pgx.Tx, symbols []string, states map[string]*engine.StreamState) (map[ruleSymbol]bool, error) {
 	// Fetch each definition once even when many of its symbols share a batch.
-	rows, err := tx.Query(ctx, `
-		SELECT r.rule_id, r.user_id, r.name, r.symbols, r.condition_json,
-		       array_agg(s.symbol ORDER BY s.symbol), array_agg(s.latched ORDER BY s.symbol)
-		FROM engine_rule_symbols s JOIN engine_rules r USING (rule_id)
-		WHERE s.symbol = ANY($1)
-		GROUP BY r.rule_id ORDER BY r.write_order`, symbols)
+	rows, err := tx.Query(ctx, loadRulesSQL, symbols)
 	if err != nil {
 		return nil, err
 	}
@@ -133,29 +145,30 @@ func saveTicks(ctx context.Context, tx pgx.Tx, states map[string]*engine.StreamS
 	if len(symbols) == 0 {
 		return nil
 	}
-	_, err := tx.Exec(ctx, `
-		INSERT INTO engine_last_ticks AS t (symbol, tick_at, price)
-		SELECT * FROM unnest($1::text[], $2::text[], $3::double precision[])
-		ON CONFLICT (symbol) DO UPDATE SET tick_at = excluded.tick_at, price = excluded.price
-		WHERE (t.tick_at, t.price) IS DISTINCT FROM (excluded.tick_at, excluded.price)`, symbols, times, prices)
+	_, err := tx.Exec(ctx, saveTicksSQL, symbols, times, prices)
 	return err
 }
 
 // Stream from the per-symbol slices, including equal timestamps and ticks
 // with no active rule. Only order within each symbol is significant.
 func appendObservations(ctx context.Context, tx pgx.Tx, batches [][]engine.Tick) error {
-	_, err := tx.CopyFrom(ctx, pgx.Identifier{"engine_eval_ticks"},
-		[]string{"symbol", "tick_at", "price"}, pgx.CopyFromFunc(func() ([]any, error) {
-			if len(batches) == 0 {
-				return nil, nil
-			}
-			tick := batches[0][0]
-			batches[0] = batches[0][1:]
-			if len(batches[0]) == 0 {
-				batches = batches[1:]
-			}
-			return []any{tick.Symbol, tick.Timestamp, tick.Price}, nil
-		}))
+	const (
+		ticksTable   = "engine_eval_ticks"
+		tickAtColumn = "tick_at"
+		priceColumn  = "price"
+	)
+	columns := []string{symbolColumn, tickAtColumn, priceColumn}
+	_, err := tx.CopyFrom(ctx, pgx.Identifier{ticksTable}, columns, pgx.CopyFromFunc(func() ([]any, error) {
+		if len(batches) == 0 {
+			return nil, nil
+		}
+		tick := batches[0][0]
+		batches[0] = batches[0][1:]
+		if len(batches[0]) == 0 {
+			batches = batches[1:]
+		}
+		return []any{tick.Symbol, tick.Timestamp, tick.Price}, nil
+	}))
 	return err
 }
 
@@ -174,10 +187,7 @@ func saveLatches(ctx context.Context, tx pgx.Tx, states map[string]*engine.Strea
 	if len(ids) == 0 {
 		return nil
 	}
-	_, err := tx.Exec(ctx, `
-		UPDATE engine_rule_symbols s SET latched = u.latched
-		FROM unnest($1::text[], $2::text[], $3::boolean[]) AS u(rule_id, symbol, latched)
-		WHERE s.rule_id = u.rule_id AND s.symbol = u.symbol`, ids, symbols, flags)
+	_, err := tx.Exec(ctx, saveLatchesSQL, ids, symbols, flags)
 	return err
 }
 
@@ -185,11 +195,18 @@ func saveAlerts(ctx context.Context, tx pgx.Tx, alerts []engine.Alert) error {
 	if len(alerts) == 0 {
 		return nil
 	}
-	_, err := tx.CopyFrom(ctx, pgx.Identifier{"engine_alerts"},
-		[]string{"user_id", "rule_id", "symbol", "triggered_at", "detected_at", "operand_values"},
-		pgx.CopyFromSlice(len(alerts), func(i int) ([]any, error) {
-			a := alerts[i]
-			return []any{a.UserID, a.RuleID, a.Symbol, a.TriggeredAt, a.DetectedAt, a.Values}, nil
-		}))
+	const (
+		alertsTable       = "engine_alerts"
+		userIDColumn      = "user_id"
+		ruleIDColumn      = "rule_id"
+		triggeredAtColumn = "triggered_at"
+		detectedAtColumn  = "detected_at"
+		valuesColumn      = "operand_values"
+	)
+	columns := []string{userIDColumn, ruleIDColumn, symbolColumn, triggeredAtColumn, detectedAtColumn, valuesColumn}
+	_, err := tx.CopyFrom(ctx, pgx.Identifier{alertsTable}, columns, pgx.CopyFromSlice(len(alerts), func(i int) ([]any, error) {
+		a := alerts[i]
+		return []any{a.UserID, a.RuleID, a.Symbol, a.TriggeredAt, a.DetectedAt, a.Values}, nil
+	}))
 	return err
 }

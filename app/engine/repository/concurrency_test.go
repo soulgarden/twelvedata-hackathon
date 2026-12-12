@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	_ "embed"
 	"errors"
 	"fmt"
 	"reflect"
@@ -12,15 +13,16 @@ import (
 	"github.com/soulgarden/twelvedata-hackathon/app/engine/repository/repotest"
 )
 
+//go:embed testdata/count_lock_waiters.sql
+var countLockWaitersSQL string
+
 // Wait for an actual overlap, independent of scheduler and connection startup.
 func waitForLocks(ctx context.Context, s *Store, count int) error {
 	check := time.NewTicker(10 * time.Millisecond)
 	defer check.Stop()
 	for {
 		var n int
-		err := s.pool.QueryRow(ctx, `
-			SELECT count(*) FROM pg_locks JOIN pg_stat_activity USING (pid)
-			WHERE application_name = current_schema() AND locktype = 'advisory' AND NOT granted`).Scan(&n)
+		err := s.pool.QueryRow(ctx, countLockWaitersSQL).Scan(&n)
 		if err != nil {
 			return err
 		}

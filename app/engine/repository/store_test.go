@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"reflect"
@@ -14,6 +15,14 @@ import (
 
 	"github.com/soulgarden/twelvedata-hackathon/app/engine"
 	"github.com/soulgarden/twelvedata-hackathon/app/engine/repository/repotest"
+)
+
+var (
+	//go:embed testdata/read_ticks.sql
+	readTicksSQL string
+
+	//go:embed testdata/reject_symbol_b.sql
+	rejectSymbolBSQL string
 )
 
 const (
@@ -70,8 +79,7 @@ func readAlerts(t *testing.T, s *Store, user string, since *time.Time) []engine.
 
 func readTicks(t *testing.T, s *Store, symbol string) []engine.Tick {
 	t.Helper()
-	rows, err := s.pool.Query(t.Context(), `
-		SELECT symbol, price, tick_at FROM engine_eval_ticks WHERE symbol = $1 ORDER BY sequence`, symbol)
+	rows, err := s.pool.Query(t.Context(), readTicksSQL, symbol)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +218,7 @@ func TestReopenPreservesTicksLatchesAndAlerts(t *testing.T) {
 func TestProcessRollsBackFlushedAlerts(t *testing.T) {
 	s := testStore(t, repotest.NewPool(t))
 	r := create(t, s, "one", a, b)
-	if _, err := s.pool.Exec(t.Context(), `ALTER TABLE engine_alerts ADD CHECK (symbol <> 'EVAL:B')`); err != nil {
+	if _, err := s.pool.Exec(t.Context(), rejectSymbolBSQL); err != nil {
 		t.Fatal(err)
 	}
 	before := snapshot(t, s, a, b)
