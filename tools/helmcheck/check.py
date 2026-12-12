@@ -40,6 +40,7 @@ class ChartTest(unittest.TestCase):
     def test_private(self):
         docs = render("other", "--set", "route.enabled=false",
                       "--set", "postgres.existingSecret=other-db",
+                      "--set", "engine.apiKeySecret.name=other-api,engine.apiKeySecret.key=api-key",
                       "--set", "image.repository=registry.example/app,image.tag=ignored",
                       "--set", f"image.digest={DIGEST},imagePullSecrets[0].name=registry")
         self.check_release("other", docs, "other-db", public=False)
@@ -103,6 +104,7 @@ class ChartTest(unittest.TestCase):
         self.assertEqual(pod["securityContext"]["runAsUser"], 65532)
         wait, = pod["initContainers"]
         app, = pod["containers"]
+        self.assertIs(app["securityContext"]["readOnlyRootFilesystem"], True)
         self.assertEqual(app["command"] + app["args"], ["/engine", "serve"])
         if public:
             self.assertEqual(app["image"], "registry.example.com/alert-engine:twelvedata-hackathon-local")
@@ -134,7 +136,20 @@ class ChartTest(unittest.TestCase):
             self.assertNotIn("value", env)
             self.assertEqual(env["valueFrom"], {"secretKeyRef": {"name": secret, "key": key}})
         env = {e["name"]: e.get("value") for e in app["env"]}
-        self.assertCountEqual(env, ["HTTP_ADDR", "DATABASE_URL", "PGPASSWORD"])
+        variable = "TWELVEDATA_API_KEY"
+        self.assertCountEqual(env, ["HTTP_ADDR", "DATABASE_URL", "PGPASSWORD", variable])
+        name, key = ("twelvedata-hackathon-api", variable) if public else ("other-api", "api-key")
+        api_env, = [e for e in app["env"] if e["name"] == variable]
+        self.assertEqual(api_env, {"name": variable, "valueFrom": {
+            "secretKeyRef": {"name": name, "key": key, "optional": False}
+        }})
+        for workload in (deployment, stateful):
+            spec = workload["template"]["spec"]
+            for container in spec.get("initContainers", []) + spec["containers"]:
+                if container is not app:
+                    self.assertNotIn(variable, [e["name"] for e in container.get("env", [])])
+                    self.assertNotIn(name, json.dumps(container))
+            self.assertNotIn(name, json.dumps(spec.get("volumes", [])))
         self.assertEqual(env["HTTP_ADDR"], ":8080")
         self.assertEqual(env["DATABASE_URL"],
                          f"postgres://engine@{postgres}:5432/engine?sslmode=disable")
@@ -155,8 +170,11 @@ class ChartTest(unittest.TestCase):
         https, = [rule for rule in egress if rule["ports"] == tcp(443)]
         destination, = https["to"]
         self.assertEqual(destination["ipBlock"]["cidr"], "0.0.0.0/0")
-        self.assertTrue({"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"}.issubset(
-            destination["ipBlock"]["except"]))
+        self.assertCountEqual(destination["ipBlock"]["except"], [
+            "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+            "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",
+            "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4",
+        ])
         if not public:
             self.assertEqual(app_net.get("ingress", []), [])
             return

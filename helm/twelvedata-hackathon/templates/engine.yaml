@@ -73,6 +73,12 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.postgres.existingSecret | quote }}
                   key: engine-password
+            - name: TWELVEDATA_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.engine.apiKeySecret.name | quote }}
+                  key: {{ .Values.engine.apiKeySecret.key | quote }}
+                  optional: false
           ports:
             - name: http
               containerPort: 8080

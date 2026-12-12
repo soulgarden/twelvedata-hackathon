@@ -30,8 +30,17 @@
     "engine": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["priorityClassName", "resources"],
+      "required": ["apiKeySecret", "priorityClassName", "resources"],
       "properties": {
+        "apiKeySecret": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "key"],
+          "properties": {
+            "name": {"$ref": "#/definitions/name"},
+            "key": {"type": "string", "maxLength": 253, "pattern": "^[a-zA-Z0-9._-]+$", "not": {"pattern": "^([.]$|[.][.])"}}
+          }
+        },
         "priorityClassName": {"$ref": "#/definitions/name"},
         "resources": {"$ref": "#/definitions/resources"}
       }

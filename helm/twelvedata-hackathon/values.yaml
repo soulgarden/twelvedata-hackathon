@@ -8,6 +8,10 @@ image:
 imagePullSecrets: []
 
 engine:
+  # Required for live REST and WebSocket data. Reference only, never the API key.
+  apiKeySecret:
+    name: twelvedata-hackathon-api
+    key: TWELVEDATA_API_KEY
   priorityClassName: example-app
   resources:
     requests:
