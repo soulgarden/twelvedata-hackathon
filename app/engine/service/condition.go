@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"regexp"
-	"strings"
 
 	"github.com/soulgarden/twelvedata-hackathon/app/engine"
 )
@@ -28,18 +26,22 @@ const (
 	childPath     = ".%s[%d]"
 	intervalPath  = pathSeparator + keyIndicator + pathSeparator + keyInterval
 
-	nonemptyTag         = "min=1"
-	onePropertyTag      = "len=1"
-	emptyObjectTag      = "required,len=0"
-	identifierPattern   = `^[A-Za-z][A-Za-z0-9_]*$`
-	invalidIndexPattern = `^(?:0[0-9]+|[-+][0-9]+)$`
+	nonemptyTag    = "min=1"
+	onePropertyTag = "len=1"
+	emptyObjectTag = "required,len=0"
 )
+
+// Stored rules can predate today's indicator catalog or field restrictions.
+// Isolate those inputs without masking malformed conditions.
+type unsupportedInputError struct{ error }
+
+func (e unsupportedInputError) Unwrap() error { return e.error }
 
 type condition struct {
 	root            *expression
 	news            bool
 	price           bool
-	hasField        bool
+	fields          map[string]engine.FieldRequest
 	indicators      map[string]engine.IndicatorRequest
 	daily, intraday string // First dependency paths selecting each clock.
 }
@@ -152,30 +154,12 @@ func (c *condition) parseGroup(raw any, path []byte, group string) (*expression,
 	return expr, nil
 }
 
-var (
-	identifier   = regexp.MustCompile(identifierPattern)
-	invalidIndex = regexp.MustCompile(invalidIndexPattern)
-)
-
-func validField(field string) bool {
-	name, suffix, ok := strings.Cut(field, pathSeparator)
-	if !ok || !identifier.MatchString(name) {
-		return false
-	}
-	for segment := range strings.SplitSeq(suffix, pathSeparator) {
-		if strings.TrimSpace(segment) == "" || invalidIndex.MatchString(segment) {
-			return false
-		}
-	}
-	return true
-}
-
 const (
 	reasonOperand        = "%s: expected exactly one of price, value, indicator or field"
 	reasonUnknownOperand = "%s.%s: unknown operand, expected price, value, indicator or field"
 	reasonPrice          = "%s.price: expected an empty object"
 	reasonValue          = "%s.value: expected a finite number"
-	reasonField          = "%s.field: expected endpoint.path with nonempty segments and unsigned indices without leading zeros"
+	reasonField          = "%s.field: use a financial endpoint.path with nonempty segments and unsigned indices without leading zeros"
 )
 
 func (c *condition) operand(input any, path string) (operand, error) {
@@ -199,13 +183,20 @@ func (c *condition) operand(input any, path string) (operand, error) {
 			}
 			op.resolve = func(observation) (float64, bool) { return value, true }
 		case keyField:
-			field, _ := raw.(string)
-			if !validField(field) {
+			field, ok := raw.(string)
+			if !ok {
 				return operand{}, invalid(reasonField, path)
 			}
+			request, ok := engine.ParseField(field)
+			if !ok {
+				return operand{}, unsupportedInputError{invalid(reasonField, path)}
+			}
+			if c.fields == nil {
+				c.fields = make(map[string]engine.FieldRequest)
+			}
+			c.fields[path] = request
 			c.daily = cmp.Or(c.daily, path+pathSeparator+keyField)
-			c.hasField = true
-			op.resolve = fromPath(path)
+			op.resolve = func(obs observation) (float64, bool) { return finiteAt(obs.fields, path) }
 		case keyIndicator:
 			request, interval, err := parseIndicator(raw, path+pathSeparator+keyIndicator)
 			if err != nil {
@@ -215,7 +206,7 @@ func (c *condition) operand(input any, path string) (operand, error) {
 				c.indicators = make(map[string]engine.IndicatorRequest)
 			}
 			c.indicators[path] = request
-			op.resolve = fromPath(path)
+			op.resolve = func(obs observation) (float64, bool) { return finiteAt(obs.indicators, path) }
 			if interval == intervalDaily {
 				c.daily = cmp.Or(c.daily, path+intervalPath)
 			} else {

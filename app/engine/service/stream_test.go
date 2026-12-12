@@ -322,12 +322,13 @@ func TestEventTimestampFormatting(t *testing.T) {
 	}
 }
 
-func TestInjectedLegacyIndicatorsPreserveRulePositions(t *testing.T) {
+func TestInjectedLegacyInputsPreserveRulePositions(t *testing.T) {
 	legacy := active("old", indicator(`"name":"sma","interval":"1min","retired_param":1`))
 	legacy.Latched = true
 	unknown := active("retired", indicator(`"name":"retired_method","interval":"1day"`))
 	store := batchWith(threshold)
-	store.states[a].Rules = append(store.states[a].Rules, legacy, active("cross", crossing), unknown)
+	retiredField := active("old-field", strings.Replace(field, "earnings.", "api_usage.", 1))
+	store.states[a].Rules = append(store.states[a].Rules, legacy, active("cross", crossing), unknown, retiredField)
 	store.states[b] = &engine.StreamState{Rules: []engine.ActiveRule{legacy, active("other", threshold)}}
 
 	submit(t, store, tick(a, 99, start), tick(b, 101, start), tick(a, 101, next))
@@ -339,7 +340,7 @@ func TestInjectedLegacyIndicatorsPreserveRulePositions(t *testing.T) {
 		t.Fatalf("unexpected alerts %v", fired)
 	}
 	if !reflect.DeepEqual(store.states[a].Rules[1], legacy) || !reflect.DeepEqual(store.states[b].Rules[0], legacy) ||
-		!reflect.DeepEqual(store.states[a].Rules[3], unknown) || store.states[a].Last.Price != 101 {
+		!reflect.DeepEqual(store.states[a].Rules[3], unknown) || !reflect.DeepEqual(store.states[a].Rules[4], retiredField) || store.states[a].Last.Price != 101 {
 		t.Fatalf("legacy state changed or valid tick was lost: %+v", store.states)
 	}
 }

@@ -176,7 +176,11 @@ func TestDailyChecksBoundaries(t *testing.T) {
 		{"cursor", bars[1].Date, bars[0].ClosedAt},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := c.root.dailyChecks(t.Context(), bars, tc.cursor, tc.createdAt, now)
+			window, err := pendingDaily(t.Context(), bars, tc.cursor, tc.createdAt, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := c.root.dailyChecks(t.Context(), window, nil, nil)
 			if err != nil || !reflect.DeepEqual(got, want) {
 				t.Fatalf("got %+v, %v, want %+v", got, err, want)
 			}
@@ -184,32 +188,28 @@ func TestDailyChecksBoundaries(t *testing.T) {
 	}
 	// A live source may skip the fetch entirely between closes.
 	for _, history := range [][]engine.DailyBar{nil, bars} {
-		got, err := c.root.dailyChecks(t.Context(), history, bars[3].Date, bars[0].ClosedAt, now)
-		if err != nil || len(got) != 0 {
+		got, err := pendingDaily(t.Context(), history, bars[3].Date, bars[0].ClosedAt, now)
+		if err != nil || got.first != len(got.bars) {
 			t.Fatalf("unexpected checks between closes: %+v, %v", got, err)
 		}
 	}
 }
 
 func TestDailyChecksFailures(t *testing.T) {
-	c, err := compile([]byte(threshold))
-	if err != nil {
-		t.Fatal(err)
-	}
 	bars := sessions(101, 102, 103)
 	now := bars[2].ClosedAt
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if got, err := c.root.dailyChecks(ctx, bars, "", time.Time{}, now); got != nil || !errors.Is(err, context.Canceled) {
+	if got, err := pendingDaily(ctx, bars, "", time.Time{}, now); got.bars != nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled: %+v, %v", got, err)
 	}
 	gap := []engine.DailyBar{bars[0], bars[2]}
-	if got, err := c.root.dailyChecks(t.Context(), gap, bars[1].Date, time.Time{}, now); got != nil || !errors.Is(err, engine.ErrUnavailable) {
+	if got, err := pendingDaily(t.Context(), gap, bars[1].Date, time.Time{}, now); got.bars != nil || !errors.Is(err, engine.ErrUnavailable) {
 		t.Fatalf("missing cursor: %+v, %v", got, err)
 	}
 	for _, closeTime := range []time.Time{{}, bars[0].ClosedAt, bars[1].ClosedAt} {
 		bars[2].ClosedAt = closeTime
-		if got, err := c.root.dailyChecks(t.Context(), bars, "", time.Time{}, now); got != nil || !errors.Is(err, engine.ErrUnavailable) {
+		if got, err := pendingDaily(t.Context(), bars, "", time.Time{}, now); got.bars != nil || !errors.Is(err, engine.ErrUnavailable) {
 			t.Fatalf("invalid close %v returned partial checks: %+v, %v", closeTime, got, err)
 		}
 	}
@@ -346,6 +346,7 @@ func TestDailyPollIsolatesLegacyAndSourceFailures(t *testing.T) {
 	store := &scheduledStore{
 		rules: []engine.ScheduledRule{
 			{Rule: replayRule(legacy, "legacy").rule},
+			{Rule: replayRule(`{"left":{"field":"API_USAGE.x"},"op":"gt","right":{"value":0}}`, "legacy").rule},
 			{Rule: replayRule(raw, "A", "B").rule},
 		},
 		saved: make(map[string][]engine.DailyCheck),
@@ -372,7 +373,7 @@ func TestDailyPollIsolatesLegacyAndSourceFailures(t *testing.T) {
 		t.Fatal(checks[0].Values)
 	}
 	blocked = false
-	store.rules[1].DailyDates = map[string]string{"B": bars[0].Date}
+	store.rules[2].DailyDates = map[string]string{"B": bars[0].Date}
 	if err := svc.pollDaily(t.Context(), store, bars[0].ClosedAt); err != nil || len(store.saved["rA"]) != 1 || len(store.saved["rB"]) != 1 {
 		t.Fatalf("legacy rule blocked recovery: %v, %v", store.saved, err)
 	}

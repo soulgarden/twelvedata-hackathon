@@ -128,7 +128,7 @@ func TestInvalidConditionPaths(t *testing.T) {
 		{strings.Replace(threshold, "100", "false", 1), "condition.right.value"},
 		{`{"all":[` + constant + `,` + constant + `]}`, "condition"},
 	}
-	for _, bad := range []string{"earnings", "foo..x", "foo. ", "foo.-1", "foo.01", "foo.+1", "/x.path", "x?y.path"} {
+	for _, bad := range []string{"earnings", "foo..x", "foo. ", "foo.-1", "foo.01", "foo.+1", "/x.path", "x?y.path", "API_usage.x", "batch.x", "Complex.x"} {
 		cases = append(cases, struct{ cond, path string }{strings.Replace(field, "earnings.earnings.0.surprise_prc", bad, 1), "condition.left.field"})
 	}
 	for _, tc := range cases {

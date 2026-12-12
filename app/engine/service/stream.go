@@ -107,7 +107,7 @@ func prepare(ctx context.Context, symbols []string, states map[string]*engine.St
 				condition, err := compile(rule.Condition)
 				switch {
 				case err != nil:
-					if _, legacy := errors.AsType[indicatorError](err); !legacy {
+					if _, legacy := errors.AsType[unsupportedInputError](err); !legacy {
 						return nil, engine.ErrUnavailable
 					}
 				case condition.priceOnly():

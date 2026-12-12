@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -9,16 +10,17 @@ import (
 )
 
 const (
-	keyName          = "name"
-	keyInterval      = "interval"
-	keyOutput        = "output"
-	keySD            = "sd"
-	keySDPeriod      = "sd_time_period"
-	methodVWAP       = "vwap"
-	keySeries        = "series_type"
-	intervalDaily    = "1day"
-	intervalTags     = "oneof=1min 5min 1h " + intervalDaily
-	streamMethodTags = "oneof=sma ema rsi roc macd bbands"
+	keyName           = "name"
+	keyInterval       = "interval"
+	keyOutput         = "output"
+	keySD             = "sd"
+	keySDPeriod       = "sd_time_period"
+	methodVWAP        = "vwap"
+	keySeries         = "series_type"
+	intervalDaily     = "1day"
+	intervalTags      = "oneof=1min 5min 1h " + intervalDaily
+	streamMethodTags  = "oneof=sma ema rsi roc macd bbands"
+	identifierPattern = `^[A-Za-z][A-Za-z0-9_]*$`
 
 	reasonIndicator            = "%s: expected an object"
 	reasonIndicatorName        = "%s.name: expected an indicator identifier"
@@ -32,11 +34,7 @@ const (
 	reasonUnsupportedParameter = "%s.%s: unsupported parameter for %s"
 )
 
-// A stored indicator may predate the current catalog. Callers processing
-// several rules can isolate it without treating malformed JSON as legacy.
-type indicatorError struct{ error }
-
-func (e indicatorError) Unwrap() error { return e.error }
+var identifier = regexp.MustCompile(identifierPattern)
 
 func parseIndicator(input any, path string) (engine.IndicatorRequest, string, error) {
 	params, ok := input.(map[string]any)
@@ -52,11 +50,11 @@ func parseIndicator(input any, path string) (engine.IndicatorRequest, string, er
 		return engine.IndicatorRequest{}, "", invalid(reasonInterval, path, interval)
 	}
 	if interval != intervalDaily && validate.Var(name, streamMethodTags) != nil {
-		return engine.IndicatorRequest{}, "", indicatorError{invalid(reasonStreamIndicator, path, name)}
+		return engine.IndicatorRequest{}, "", unsupportedInputError{invalid(reasonStreamIndicator, path, name)}
 	}
 	definition, known := indicatorCatalog[name]
 	if !known {
-		return engine.IndicatorRequest{}, "", indicatorError{invalid(reasonUnknownIndicator, path, name)}
+		return engine.IndicatorRequest{}, "", unsupportedInputError{invalid(reasonUnknownIndicator, path, name)}
 	}
 	if err := definition.params.validate(name, interval, path, params); err != nil {
 		return engine.IndicatorRequest{}, "", err
@@ -83,7 +81,7 @@ func (allowed parameters) validate(name, interval, path string, params map[strin
 		}
 		rule, ok := allowed[key]
 		if !ok {
-			return indicatorError{invalid(reasonUnsupportedParameter, path, key, name)}
+			return unsupportedInputError{invalid(reasonUnsupportedParameter, path, key, name)}
 		}
 		if interval != intervalDaily && key == keySeries {
 			rule = priceSeries

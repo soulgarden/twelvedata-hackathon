@@ -41,17 +41,16 @@ type expression struct {
 // An observation contains all inputs for one tick or closed session. Keeping
 // the whole predecessor makes crossings independent of short-circuit order.
 type observation struct {
-	price  float64
-	values map[string]float64
+	price      float64
+	indicators map[string]float64
+	fields     map[string]float64
 }
 
 type resolver func(observation) (float64, bool)
 
-func fromPath(path string) resolver {
-	return func(obs observation) (float64, bool) {
-		value, ok := obs.values[path]
-		return value, ok && !math.IsNaN(value) && !math.IsInf(value, 0)
-	}
+func finiteAt(values map[string]float64, path string) (float64, bool) {
+	value, ok := values[path]
+	return value, ok && !math.IsNaN(value) && !math.IsInf(value, 0)
 }
 
 type operand struct {

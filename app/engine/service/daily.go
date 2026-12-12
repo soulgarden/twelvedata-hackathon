@@ -23,11 +23,47 @@ type liveDailySource interface {
 	LiveHistory(ctx context.Context, symbol string, days int, indicators map[string]engine.IndicatorRequest, createdAt time.Time, cursor string) ([]engine.DailyBar, error)
 }
 
+// A successful response omits confirmed missing operands. Any error blocks
+// the whole observation, even if another branch would decide the result.
+type fieldSource interface {
+	Fields(ctx context.Context, symbol string, requests map[string]engine.FieldRequest) (map[string]float64, error)
+}
+
+func (s *Service) supportsFields(c *condition) bool {
+	_, ok := s.source.(fieldSource)
+	return len(c.fields) == 0 || ok
+}
+
+func (s *Service) loadFields(ctx context.Context, c *condition, symbol string) (map[string]float64, error) {
+	if len(c.fields) == 0 {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	values, err := s.source.(fieldSource).Fields(ctx, symbol, c.fields)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		return nil, engine.ErrUnavailable
+	}
+	// Own one immutable snapshot for this symbol. Even an empty snapshot
+	// replaces all previously observed fields when the cursor advances.
+	fields := make(map[string]float64, len(values))
+	for path := range c.fields {
+		if value, ok := finiteAt(values, path); ok {
+			fields[path] = value
+		}
+	}
+	return fields, nil
+}
+
 func (s *Service) history(ctx context.Context, c *condition, symbol string, days int, rule *engine.ScheduledRule) ([]engine.DailyBar, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if s.source == nil || c.hasField {
+	if s.source == nil || !s.supportsFields(c) {
 		return nil, engine.ErrUnavailable
 	}
 	var bars []engine.DailyBar
@@ -58,11 +94,11 @@ func (s *Service) history(ctx context.Context, c *condition, symbol string, days
 	return bars, nil
 }
 
-func (e *expression) matchDaily(bars []engine.DailyBar, i int) (observation, bool) {
-	now := observation{price: bars[i].Close, values: bars[i].Values}
+func (e *expression) matchDaily(bars []engine.DailyBar, i int, currentFields, previousFields map[string]float64) (observation, bool) {
+	now := observation{price: bars[i].Close, indicators: bars[i].Values, fields: currentFields}
 	var previous *observation
 	if i > 0 {
-		previous = &observation{price: bars[i-1].Close, values: bars[i-1].Values}
+		previous = &observation{price: bars[i-1].Close, indicators: bars[i-1].Values, fields: previousFields}
 	}
 	return now, e.match(now, previous)
 }
@@ -74,6 +110,11 @@ func (s *Service) replay(ctx context.Context, c *condition, symbols []string, da
 		if err != nil {
 			return nil, err
 		}
+		// Freeze today's snapshot for the entire window, including context.
+		fields, err := s.loadFields(ctx, c, symbol)
+		if err != nil {
+			return nil, err
+		}
 		// The predecessor supplies only a crossing pair. Start each symbol's
 		// window armed, even when the previous day's threshold was true.
 		latched := false
@@ -81,7 +122,7 @@ func (s *Service) replay(ctx context.Context, c *condition, symbols []string, da
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			obs, matched := c.root.matchDaily(bars, i)
+			obs, matched := c.root.matchDaily(bars, i, fields, fields)
 			if matched && !latched {
 				alerts = append(alerts, engine.BacktestAlert{
 					Symbol: symbol, Date: bars[i].Date, Values: c.root.snapshot(obs),
@@ -136,12 +177,12 @@ func (s *Service) pollDaily(ctx context.Context, store dailyStore, now time.Time
 		}
 		c, err := compile(rule.Condition)
 		if err != nil {
-			if _, legacy := errors.AsType[indicatorError](err); !legacy {
+			if _, legacy := errors.AsType[unsupportedInputError](err); !legacy {
 				failure = engine.ErrUnavailable
 			}
 			continue
 		}
-		if c.daily == "" || c.hasField {
+		if c.daily == "" || !s.supportsFields(c) {
 			continue
 		}
 		for _, symbol := range rule.Symbols {
@@ -173,45 +214,78 @@ func (s *Service) catchUp(ctx context.Context, store dailyStore, rule engine.Sch
 	if err != nil {
 		return err
 	}
-	checks, err := c.root.dailyChecks(ctx, bars, cursor, rule.CreatedAt, now)
+	window, err := pendingDaily(ctx, bars, cursor, rule.CreatedAt, now)
+	if err != nil || window.first == len(window.bars) {
+		return err
+	}
+	fields, err := s.loadFields(ctx, c, symbol)
 	if err != nil {
 		return err
 	}
-	if len(checks) == 0 {
-		return nil
+	checks, err := c.root.dailyChecks(ctx, window, fields, rule.DailyFields[symbol])
+	if err != nil {
+		return err
 	}
 	return store.SaveDaily(ctx, rule.ID, symbol, checks)
 }
 
-// Keep the full history for crossings, even when the previous close is
-// excluded by activation or the cursor.
-func (e *expression) dailyChecks(ctx context.Context, bars []engine.DailyBar, cursor string, createdAt, now time.Time) ([]engine.DailyCheck, error) {
-	var checks []engine.DailyCheck
+type dailyWindow struct {
+	bars   []engine.DailyBar
+	first  int // First eligible close. Earlier bars supply crossing context.
+	cursor string
+}
+
+// Validate the full pending range before spending credits on fields.
+func pendingDaily(ctx context.Context, bars []engine.DailyBar, cursor string, createdAt, now time.Time) (dailyWindow, error) {
+	window := dailyWindow{bars: bars, cursor: cursor}
 	foundCursor := cursor == ""
 	for i, bar := range bars {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return dailyWindow{}, err
 		}
 		if bar.ClosedAt.IsZero() || i > 0 && !bar.ClosedAt.After(bars[i-1].ClosedAt) {
-			return nil, engine.ErrUnavailable
+			return dailyWindow{}, engine.ErrUnavailable
 		}
 		if bar.ClosedAt.After(now) {
+			window.bars = bars[:i]
 			break
 		}
 		if bar.Date <= cursor {
 			foundCursor = bar.Date == cursor
+			window.first = i + 1
 			continue
 		}
 		// If we have committed a close before, the fetched history must
 		// overlap it. A truncated page could hide a crossing or a rearm.
 		if !foundCursor {
-			return nil, engine.ErrUnavailable
+			return dailyWindow{}, engine.ErrUnavailable
 		}
 		if !bar.ClosedAt.After(createdAt) {
-			continue
+			window.first = i + 1
 		}
-		obs, matched := e.matchDaily(bars, i)
+	}
+	return window, nil
+}
+
+func (e *expression) dailyChecks(ctx context.Context, window dailyWindow, fields, previousFields map[string]float64) ([]engine.DailyCheck, error) {
+	bars, cursor := window.bars, window.cursor
+	// Revisions update prices and indicators. Only the exact committed
+	// predecessor can supply observed fields, never a pre-activation bar.
+	if window.first == 0 || bars[window.first-1].Date != cursor {
+		previousFields = nil
+	}
+	checks := make([]engine.DailyCheck, 0, len(bars)-window.first)
+	for i := window.first; i < len(bars); i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		bar := bars[i]
+		obs, matched := e.matchDaily(bars, i, fields, previousFields)
 		check := engine.DailyCheck{Date: bar.Date, ClosedAt: bar.ClosedAt, Matched: matched}
+		if fields != nil {
+			check.Fields, check.PreviousDate = fields, cursor
+			previousFields, cursor = fields, bar.Date
+		}
 		if matched {
 			check.Values = e.snapshot(obs)
 		}
