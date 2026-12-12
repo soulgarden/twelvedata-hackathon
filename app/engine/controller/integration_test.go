@@ -184,3 +184,42 @@ func TestHTTPBatchAtomicityAndRetries(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+// OP-11. A valid deep union binds once, and one bad leaf reports its full path.
+func TestNestedConditionValidation(t *testing.T) {
+	h := testEngine(t)()
+	condition := `{"left":{"price":{}},"op":"gt","right":{"value":100}}`
+	path := ".right.Value"
+	for i := range 24 {
+		group := []string{"all", "any"}[i%2]
+		condition = fmt.Sprintf(`{"%s":[%s]}`, group, condition)
+		path = "." + group + "[0]" + path
+	}
+	rule := `{"name":"deep","symbols":["EVAL:A"],"condition":` + condition + `}`
+	request(t, h, "POST", rules, rule, 201)
+	bad := strings.Replace(rule, `"value"`, `"Value"`, 1)
+	if got := request(t, h, "POST", rules, bad, 400); !strings.Contains(got, "condition"+path) {
+		t.Fatalf("missing deep operand path: %s", got)
+	}
+}
+
+func TestHTTPStoredRuleDepthRoundTrip(t *testing.T) {
+	checkRuleDepthRoundTrip(t, testEngine(t)())
+}
+
+func TestHTTPLongIndicatorPeriod(t *testing.T) {
+	h := testEngine(t)()
+	rule := func(period string) string {
+		return `{"name":"long","symbols":["AAPL"],"condition":{"left":{"indicator":{"name":"sma","interval":"1day","time_period":` + period + `}},"op":"gt","right":{"value":1}}}`
+	}
+	for _, invalid := range []string{longDecimal(9_999), "3." + strings.Repeat("0", 10_000) + "1"} {
+		if reason := request(t, h, "POST", rules, rule(invalid), 400); !strings.Contains(reason, "condition.left.indicator.time_period") {
+			t.Errorf("missing invalid period path: %s", reason)
+		}
+	}
+	one := longDecimal(99_999)
+	request(t, h, "POST", rules, rule(one), 201)
+	if listed := request(t, h, "GET", rules, "", 200); !strings.Contains(listed, `"time_period":`+one) {
+		t.Fatal("original period missing from listed rule")
+	}
+}

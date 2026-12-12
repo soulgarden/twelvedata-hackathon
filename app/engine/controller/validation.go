@@ -2,23 +2,64 @@ package controller
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
+	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/gin-gonic/gin"
+
+	"github.com/soulgarden/twelvedata-hackathon/app/engine/controller/api"
 )
 
-const maxBodyBytes = 4 << 20
+const (
+	rulesRoute      = "/users/:user_id/rules"
+	ticksRoute      = "/eval/ticks"
+	ruleInput       = "RuleInput"
+	tickBatch       = "TickBatch"
+	conditionField  = "condition"
+	symbolsField    = "symbols"
+	timestampFormat = "date-time"
+)
 
-func validateRequest(c *gin.Context) {
+type bodySchemas map[string]*openapi3.Schema
+
+var requestSchemas = sync.OnceValue(func() bodySchemas {
+	doc, err := api.GetSpec()
+	if err != nil {
+		panic(err)
+	}
+	if err := doc.Validate(context.Background()); err != nil {
+		panic(err)
+	}
+
+	// Only validate the envelope here. Recursing through oneOf would hide
+	// the precise field paths reported by the domain compiler.
+	rule := *doc.Components.Schemas[ruleInput].Value
+	rule.Properties = maps.Clone(rule.Properties)
+	rule.Properties[conditionField] = openapi3.NewObjectSchema().NewRef()
+
+	// The service validates symbol count and uniqueness.
+	symbol := rule.Properties[symbolsField].Value.Items.Value
+	rule.Properties[symbolsField] = openapi3.NewArraySchema().WithItems(symbol).NewRef()
+	return bodySchemas{rulesRoute: &rule, ticksRoute: doc.Components.Schemas[tickBatch].Value}
+})
+
+func (schemas bodySchemas) validateRequest(c *gin.Context) {
+	const (
+		invalidEncoding = ": invalid URL encoding"
+		invalidPath     = ": invalid path value"
+	)
 	// Match on the raw path to keep escaped slashes inside IDs. Gin's
 	// automatic query unescaping would also translate a literal '+' to space.
 	for i, param := range c.Params {
@@ -27,212 +68,154 @@ func validateRequest(c *gin.Context) {
 			var err error
 			value, err = url.PathUnescape(value)
 			if err != nil {
-				fail(c, http.StatusBadRequest, param.Key+": invalid URL encoding")
+				fail(c, http.StatusBadRequest, param.Key+invalidEncoding)
 				return
 			}
 		}
 		if !utf8.ValidString(value) || strings.ContainsRune(value, 0) {
-			fail(c, http.StatusBadRequest, param.Key+": invalid path value")
+			fail(c, http.StatusBadRequest, param.Key+invalidPath)
 			return
 		}
 		c.Params[i].Value = value
 	}
 
-	if c.Request.Method == http.MethodGet {
+	switch c.Request.Method {
+	case http.MethodGet:
 		if err := checkQuery(c.Request.URL.RawQuery); err != nil {
 			fail(c, http.StatusBadRequest, err.Error())
 		}
-		return
+	case http.MethodPost:
+		if schema := schemas[c.FullPath()]; schema != nil {
+			validateBody(c, schema)
+		}
 	}
-	if c.Request.Method != http.MethodPost || c.FullPath() == "" {
-		return
-	}
-
-	media, _, err := mime.ParseMediaType(c.GetHeader("Content-Type"))
-	if err != nil || media != gin.MIMEJSON || len(c.Request.Header.Values("Content-Type")) != 1 {
-		fail(c, http.StatusUnsupportedMediaType, "Content-Type: expected application/json")
-		return
-	}
-	raw, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, maxBodyBytes))
-	var tooLarge *http.MaxBytesError
-	if errors.As(err, &tooLarge) {
-		fail(c, http.StatusRequestEntityTooLarge, "body: request exceeds 4 MiB")
-		return
-	}
-	if err != nil || !utf8.Valid(raw) {
-		fail(c, http.StatusBadRequest, "body: expected UTF-8 JSON")
-		return
-	}
-	kind := "rule"
-	if c.FullPath() == "/eval/ticks" {
-		kind = "batch"
-	}
-	if err := checkBody(raw, kind); err != nil {
-		fail(c, http.StatusBadRequest, err.Error())
-		return
-	}
-	c.Request.Body = io.NopCloser(bytes.NewReader(raw))
 }
 
 func checkQuery(raw string) error {
+	const (
+		days         = "days"
+		since        = "since"
+		invalidQuery = "query: invalid URL encoding for since or days"
+		invalidCount = "%s: expected exactly one nonempty value"
+		invalidDays  = days + ": expected a positive integer"
+	)
 	query, err := url.ParseQuery(raw)
 	if err != nil {
-		return errors.New("query: invalid URL encoding for since or days")
+		return errors.New(invalidQuery)
 	}
-	for _, key := range []string{"days", "since"} {
+	for _, key := range []string{days, since} {
 		values, ok := query[key]
 		if !ok {
 			continue
 		}
 		if len(values) != 1 || strings.TrimSpace(values[0]) == "" {
-			return fmt.Errorf("%s: expected exactly one nonempty value", key)
+			return fmt.Errorf(invalidCount, key)
 		}
-		if key == "days" {
+		if key == days {
 			n, err := strconv.ParseUint(values[0], 10, strconv.IntSize-1)
 			if err != nil || n == 0 {
-				return errors.New("days: expected a positive integer")
+				return errors.New(invalidDays)
 			}
 		}
 	}
 	return nil
 }
 
-// Validate the wire envelope before Gin can collapse duplicate keys, accept
-// case aliases, or turn a missing or null value into a zero-valued Go field.
-// The service validates the rule tree in the original condition JSON.
-var requiredFields = map[string]map[string]string{
-	"rule":  {"name": "string", "symbols": "symbols", "condition": "condition"},
-	"batch": {"ticks": "ticks"},
-	"tick":  {"symbol": "string", "price": "number", "timestamp": "string"},
-}
+const (
+	maxBodyBytes     = 4 << 20
+	maxJSONDepth     = 10_000 // encoding/json limit on nested objects and arrays
+	ruleListDepth    = 2      // ListRules wraps each rule in a response object and an array.
+	contentType      = "Content-Type"
+	invalidJSON      = "body: invalid JSON request"
+	singleObject     = "body: expected a single JSON object"
+	tooLarge         = "body: request exceeds 4 MiB"
+	unsupportedMedia = contentType + ": expected " + gin.MIMEJSON
+)
 
-var arrayElements = map[string]string{"symbols": "string", "ticks": "tick", "": ""}
+// The service parses timestamps with arbitrary precision and both RFC 3339 cases.
+var serviceTimestamps = openapi3.WithStringFormatValidator(timestampFormat,
+	openapi3.NewCallbackValidator(func(string) error { return nil }))
 
-func checkBody(raw []byte, kind string) error {
-	d := json.NewDecoder(bytes.NewReader(raw))
-	d.UseNumber()
-	if err := checkValue(d, nil, kind, 0); err != nil {
-		return err
+func validateBody(c *gin.Context, schema *openapi3.Schema) {
+	media, _, err := mime.ParseMediaType(c.GetHeader(contentType))
+	if err != nil || media != gin.MIMEJSON || len(c.Request.Header.Values(contentType)) != 1 {
+		fail(c, http.StatusUnsupportedMediaType, unsupportedMedia)
+		return
 	}
-	if _, err := d.Token(); err != io.EOF {
-		return errors.New("body: expected a single JSON object")
-	}
-	return nil
-}
 
-func checkValue(d *json.Decoder, path []byte, kind string, depth int) error {
-	token, err := d.Token()
+	raw, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, maxBodyBytes))
+	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		fail(c, http.StatusRequestEntityTooLarge, tooLarge)
+		return
+	}
 	if err != nil {
-		return malformed(path, d)
+		fail(c, http.StatusBadRequest, invalidJSON)
+		return
 	}
-	switch t := token.(type) {
-	case json.Delim:
-		// Match encoding/json's limit before descending through tokens.
-		if depth >= 10000 {
-			return errors.New("body: JSON nesting exceeds decoder limit")
-		}
-		switch t {
-		case '{':
-			if kind == "" || kind == "condition" || requiredFields[kind] != nil {
-				return checkObject(d, path, requiredFields[kind], depth+1)
+
+	maxDepth := maxJSONDepth
+	if c.FullPath() == rulesRoute {
+		maxDepth -= ruleListDepth
+	}
+	normalized, err := normalizeJSON(raw, maxDepth)
+	if err != nil {
+		fail(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	var body any
+	if err := json.Unmarshal(normalized, &body); err != nil {
+		fail(c, http.StatusBadRequest, singleObject)
+		return
+	}
+	if err := schema.VisitJSON(body, serviceTimestamps); err != nil {
+		fail(c, http.StatusBadRequest, schemaReason(err))
+		return
+	}
+
+	// Rule validation and storage need the original decimal literals.
+	if c.FullPath() == ticksRoute {
+		raw = normalized
+	}
+	c.Request.Body = io.NopCloser(bytes.NewReader(raw))
+}
+
+func schemaReason(err error) string {
+	const (
+		properties        = "properties"
+		unexpectedField   = ": unexpected field"
+		invalidSymbol     = "expected a nonblank symbol"
+		invalidTickSymbol = "expected EVAL: followed by a nonblank symbol"
+		invalidEvalSuffix = "expected a nonblank symbol after EVAL:"
+		pattern           = "pattern"
+		minLength         = "minLength"
+		tickSymbol        = "symbol"
+		forbidden         = "not"
+		separator         = ": "
+	)
+	// Never return the full schema error, which includes the input data.
+	problem, ok := errors.AsType[*openapi3.SchemaError](err)
+	if !ok {
+		return invalidJSON
+	}
+	path := problem.JSONPointer()
+	switch problem.SchemaField {
+	case properties:
+		// kin-openapi reports unsupported properties on their parent object.
+		object, _ := problem.Value.(map[string]any)
+		for key := range object {
+			if problem.Schema.Properties[key] == nil {
+				return fieldPath(append(path, key)) + unexpectedField
 			}
-		case '[':
-			if child, ok := arrayElements[kind]; ok {
-				return checkArray(d, path, child, depth+1)
-			}
 		}
-	case string:
-		if strings.ContainsRune(t, 0) {
-			return fmt.Errorf("%s: null character in string", path)
+	case forbidden:
+		return fieldPath(path) + separator + invalidEvalSuffix
+	case pattern, minLength:
+		if len(path) > 0 && path[len(path)-1] == tickSymbol {
+			return fieldPath(path) + separator + invalidTickSymbol
 		}
-		if kind == "string" || kind == "" {
-			return nil
-		}
-	case json.Number:
-		n, err := t.Float64()
-		// ParseFloat can round an underflowing nonzero number to zero.
-		mantissa, _, _ := strings.Cut(strings.ToLower(t.String()), "e")
-		if err != nil || (n == 0 && strings.ContainsAny(mantissa, "123456789")) {
-			return fmt.Errorf("%s: number outside float64 range", path)
-		}
-		if kind == "number" || kind == "" {
-			return nil
-		}
-	case bool:
-		if kind == "" {
-			return nil
+		if len(path) > 0 && path[0] == symbolsField {
+			return fieldPath(path) + separator + invalidSymbol
 		}
 	}
-	if len(path) == 0 {
-		return errors.New("body: expected a JSON object")
-	}
-	if kind == "" {
-		return fmt.Errorf("%s: null is not allowed", path)
-	}
-	switch kind {
-	case "symbols", "ticks":
-		kind = "array"
-	case "condition", "tick":
-		kind = "object"
-	}
-	return fmt.Errorf("%s: expected %s", path, kind)
-}
-
-func checkArray(d *json.Decoder, path []byte, child string, depth int) error {
-	for i := 0; d.More(); i++ {
-		p := strconv.AppendInt(append(path, '['), int64(i), 10)
-		if err := checkValue(d, append(p, ']'), child, depth); err != nil {
-			return err
-		}
-	}
-	if _, err := d.Token(); err != nil {
-		return malformed(path, d)
-	}
-	return nil
-}
-
-func checkObject(d *json.Decoder, path []byte, fields map[string]string, depth int) error {
-	seen := make(map[string]bool)
-	prefix := path
-	if len(prefix) != 0 {
-		prefix = append(prefix, '.')
-	}
-	for d.More() {
-		token, err := d.Token()
-		if err != nil {
-			return malformed(path, d)
-		}
-		key, ok := token.(string)
-		if !ok || strings.ContainsRune(key, 0) {
-			return malformed(path, d)
-		}
-		p := append(prefix, key...)
-		if seen[key] {
-			return fmt.Errorf("%s: duplicate key", p)
-		}
-		seen[key] = true
-		kind, ok := fields[key]
-		if fields != nil && !ok {
-			return fmt.Errorf("%s: unexpected field", p)
-		}
-		if err := checkValue(d, p, kind, depth); err != nil {
-			return err
-		}
-	}
-	if _, err := d.Token(); err != nil {
-		return malformed(path, d)
-	}
-	for key := range fields {
-		if !seen[key] {
-			return fmt.Errorf("%s%s: required field", prefix, key)
-		}
-	}
-	return nil
-}
-
-func malformed(path []byte, d *json.Decoder) error {
-	if len(path) == 0 {
-		path = []byte("body")
-	}
-	return fmt.Errorf("%s: malformed JSON at byte %d", path, d.InputOffset())
+	return fieldPath(path) + separator + problem.Reason
 }

@@ -4,12 +4,19 @@ import (
 	"context"
 	"fmt"
 	"maps"
-	"math"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/soulgarden/twelvedata-hackathon/app/engine"
+)
+
+const (
+	reasonTickSymbol        = "ticks[%d].symbol: expected EVAL: followed by a nonblank symbol"
+	reasonTickPrice         = "ticks[%d].price: expected a finite number"
+	reasonTickTimestamp     = "ticks[%d].timestamp: expected an RFC 3339 timestamp with a time zone"
+	reasonTickOrder         = "ticks[%d].timestamp: %s %s is before the previous tick %s"
+	reasonUnavailableInputs = "%w: condition requires data beyond stream prices"
 )
 
 // Submit validates the injection envelope before locking any symbols. The
@@ -25,16 +32,15 @@ func (s *Service) Submit(ctx context.Context, ticks []engine.Tick) error {
 			return err
 		}
 		tick := &batch[i]
-		suffix, ok := strings.CutPrefix(tick.Symbol, evalPrefix)
-		if !ok || strings.TrimSpace(suffix) == "" {
-			return invalid("ticks[%d].symbol: expected EVAL: followed by a nonblank symbol", i)
+		if validate.Var(tick.Symbol, injectedSymbolTags) != nil {
+			return invalid(reasonTickSymbol, i)
 		}
-		if math.IsNaN(tick.Price) || math.IsInf(tick.Price, 0) {
-			return invalid("ticks[%d].price: expected a finite number", i)
+		if validate.Var(tick.Price, finiteTag) != nil {
+			return invalid(reasonTickPrice, i)
 		}
 		ts, ok := parseTimestamp(tick.Timestamp)
 		if !ok {
-			return invalid("ticks[%d].timestamp: expected an RFC 3339 timestamp with a time zone", i)
+			return invalid(reasonTickTimestamp, i)
 		}
 		tick.Timestamp = ts.String()
 		symbols[tick.Symbol] = struct{}{}
@@ -76,8 +82,8 @@ func validateOrder(ticks []engine.Tick, states map[string]*engine.StreamState) e
 	for i, tick := range ticks {
 		// Canonical UTC timestamps sort lexically once the trailing Z is
 		// removed. Equal fractions always have the same canonical length.
-		if strings.TrimSuffix(tick.Timestamp, "Z") < strings.TrimSuffix(previous[tick.Symbol], "Z") {
-			return invalid("ticks[%d].timestamp: %s %s is before the previous tick %s", i, tick.Symbol, tick.Timestamp, previous[tick.Symbol])
+		if strings.TrimSuffix(tick.Timestamp, utcSuffix) < strings.TrimSuffix(previous[tick.Symbol], utcSuffix) {
+			return invalid(reasonTickOrder, i, tick.Symbol, tick.Timestamp, previous[tick.Symbol])
 		}
 		previous[tick.Symbol] = tick.Timestamp
 	}
@@ -102,7 +108,7 @@ func prepare(ctx context.Context, symbols []string, states map[string]*engine.St
 					return nil, engine.ErrUnavailable
 				}
 				if condition.root == nil {
-					return nil, fmt.Errorf("%w: condition requires data beyond stream prices", engine.ErrUnavailable)
+					return nil, fmt.Errorf(reasonUnavailableInputs, engine.ErrUnavailable)
 				}
 				expr = condition.root
 				compiled[key] = expr

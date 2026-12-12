@@ -1,19 +1,36 @@
 package service
 
-import "github.com/soulgarden/twelvedata-hackathon/app/engine"
+import (
+	"maps"
+	"slices"
+	"strings"
+
+	"github.com/soulgarden/twelvedata-hackathon/app/engine"
+)
 
 type pair struct{ left, right float64 }
 
 type comparison func(current, previous pair, hasPrevious bool) bool
 
+const (
+	opGT           = "gt"
+	opGTE          = "gte"
+	opLT           = "lt"
+	opLTE          = "lte"
+	opCrossesAbove = "crosses_above"
+	opCrossesBelow = "crosses_below"
+)
+
 var operators = map[string]comparison{
-	"gt":            func(now, _ pair, _ bool) bool { return now.left > now.right },
-	"gte":           func(now, _ pair, _ bool) bool { return now.left >= now.right },
-	"lt":            func(now, _ pair, _ bool) bool { return now.left < now.right },
-	"lte":           func(now, _ pair, _ bool) bool { return now.left <= now.right },
-	"crosses_above": func(now, prev pair, ok bool) bool { return ok && prev.left <= prev.right && now.left > now.right },
-	"crosses_below": func(now, prev pair, ok bool) bool { return ok && prev.left >= prev.right && now.left < now.right },
+	opGT:           func(now, _ pair, _ bool) bool { return now.left > now.right },
+	opGTE:          func(now, _ pair, _ bool) bool { return now.left >= now.right },
+	opLT:           func(now, _ pair, _ bool) bool { return now.left < now.right },
+	opLTE:          func(now, _ pair, _ bool) bool { return now.left <= now.right },
+	opCrossesAbove: func(now, prev pair, ok bool) bool { return ok && prev.left <= prev.right && now.left > now.right },
+	opCrossesBelow: func(now, prev pair, ok bool) bool { return ok && prev.left >= prev.right && now.left < now.right },
 }
+
+var operatorNames = strings.Join(slices.Sorted(maps.Keys(operators)), choiceSeparator)
 
 type expression struct {
 	group       string
@@ -33,7 +50,7 @@ func (e *expression) values(price float64) pair {
 
 func (e *expression) match(price float64, last *engine.Tick) bool {
 	if e.group != "" {
-		all := e.group == "all"
+		all := e.group == groupAll
 		for _, child := range e.children {
 			if child.match(price, last) != all {
 				return !all

@@ -6,9 +6,20 @@ import (
 	"time"
 )
 
+const (
+	utcSuffix         = "Z"
+	utcSecondLayout   = "2006-01-02T15:04:05"
+	dateTimeSeparator = "T"
+	fractionSeparator = "."
+	zeroDigit         = "0"
+	millisPadding     = "000"
+	microsPadding     = "000000"
+	timestampSyntax   = `^([0-9]{4}-[0-9]{2}-[0-9]{2})[Tt]([0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]+))?([Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$`
+)
+
 // time.Parse accepts some invalid offsets and truncates sub-nanosecond
 // precision. Parse the calendar and offset separately from the decimal.
-var timestampPattern = regexp.MustCompile(`^([0-9]{4}-[0-9]{2}-[0-9]{2})[Tt]([0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]+))?([Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$`)
+var timestampPattern = regexp.MustCompile(timestampSyntax)
 
 type timestamp struct {
 	second   time.Time
@@ -20,26 +31,26 @@ func parseTimestamp(text string) (timestamp, bool) {
 	if parts == nil {
 		return timestamp{}, false
 	}
-	second, err := time.Parse(time.RFC3339, parts[1]+"T"+parts[2]+strings.ToUpper(parts[4]))
+	second, err := time.Parse(time.RFC3339, parts[1]+dateTimeSeparator+parts[2]+strings.ToUpper(parts[4]))
 	second = second.UTC()
 	if err != nil || second.Year() < 0 || second.Year() > 9999 {
 		return timestamp{}, false
 	}
-	return timestamp{second, strings.TrimRight(parts[3], "0")}, true
+	return timestamp{second, strings.TrimRight(parts[3], zeroDigit)}, true
 }
 
 func (ts timestamp) String() string {
-	prefix := ts.second.Format("2006-01-02T15:04:05")
+	prefix := ts.second.Format(utcSecondLayout)
 	f := ts.fraction
 	switch {
 	case f == "":
-		return prefix + "Z"
+		return prefix + utcSuffix
 	case len(f) < 3:
-		f += "000"[len(f):]
+		f += millisPadding[len(f):]
 	case len(f) > 3 && len(f) < 6:
-		f += "000000"[len(f):]
+		f += microsPadding[len(f):]
 	}
-	return prefix + "." + f + "Z"
+	return prefix + fractionSeparator + f + utcSuffix
 }
 
 // Detections are stored at microsecond precision. Rounding down the

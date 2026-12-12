@@ -13,6 +13,16 @@ info:
     The current body limit is 4 MiB. Larger bodies return 413 and
     unsupported media types return 415.
 
+    POST /users/{user_id}/rules allows at most 9,998 nested JSON objects
+    and arrays, counting the outer object. Deeper requests return 400.
+    GET /users/{user_id}/rules adds a response object and a rules array,
+    bringing the maximum depth to the 10,000 levels supported by Go's
+    encoding/json.
+
+    The engine checks indicator parameter bounds and integer requirements
+    before rounding to float64. For an integer period, 3.0 and 3e0 are
+    valid. The fractional value 3.00000000000000001 returns 400.
+
     JSON keys are case-sensitive. Duplicate keys at any depth are compared
     after decoding JSON escapes and return 400. Malformed JSON, invalid
     numbers and unknown properties outside indicator parameters also return
@@ -477,6 +487,7 @@ components:
       minLength: 1
       pattern: '\S'
       not:
+        type: string
         pattern: '^EVAL:\s*$'
       example: EUR/USD
     Symbols:

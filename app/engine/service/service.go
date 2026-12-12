@@ -17,32 +17,33 @@ func New(store engine.Store) *Service {
 	return &Service{store: store}
 }
 
+const (
+	evalPrefix           = "EVAL:"
+	operationDailyNews   = "daily and news rules"
+	operationBacktest    = "backtests"
+	invalidFormat        = "%w: %s"
+	reasonRealSymbols    = "symbols[%d]: %s do not support %q"
+	reasonSince          = "since: expected an RFC 3339 timestamp with a time zone"
+	reasonDays           = "days: expected a positive integer"
+	reasonNewsReplay     = "condition.news: news rules do not support backtests"
+	reasonIntradayReplay = "%s: backtests require the 1day interval"
+	reasonNoCandles      = "%w: daily candles unavailable"
+)
+
 func invalid(format string, args ...any) error {
-	return fmt.Errorf("%w: %s", engine.ErrInvalid, fmt.Sprintf(format, args...))
+	return fmt.Errorf(invalidFormat, engine.ErrInvalid, fmt.Sprintf(format, args...))
 }
 
-const evalPrefix = "EVAL:"
-
 func (s *Service) Create(ctx context.Context, userID string, rule engine.Rule) (string, error) {
-	if len(rule.Symbols) == 0 {
-		return "", invalid("symbols: supply at least one symbol")
-	}
-	seen := make(map[string]int, len(rule.Symbols))
-	for i, symbol := range rule.Symbols {
-		if strings.TrimSpace(strings.TrimPrefix(symbol, evalPrefix)) == "" {
-			return "", invalid("symbols[%d]: expected a nonblank symbol or an EVAL: symbol with a nonblank suffix", i)
-		}
-		if first, exists := seen[symbol]; exists {
-			return "", invalid("symbols[%d]: duplicate of symbols[%d]", i, first)
-		}
-		seen[symbol] = i
+	if err := validateSymbols(rule.Symbols); err != nil {
+		return "", err
 	}
 	condition, err := compile(rule.Condition)
 	if err != nil {
 		return "", err
 	}
 	if condition.daily != "" || condition.news {
-		if err := requireRealSymbols(rule.Symbols, "daily and news rules"); err != nil {
+		if err := requireRealSymbols(rule.Symbols, operationDailyNews); err != nil {
 			return "", err
 		}
 	}
@@ -52,7 +53,7 @@ func (s *Service) Create(ctx context.Context, userID string, rule engine.Rule) (
 func requireRealSymbols(symbols []string, operation string) error {
 	for i, symbol := range symbols {
 		if strings.HasPrefix(symbol, evalPrefix) {
-			return invalid("symbols[%d]: %s do not support %q", i, operation, symbol)
+			return invalid(reasonRealSymbols, i, operation, symbol)
 		}
 	}
 	return nil
@@ -72,21 +73,21 @@ func (s *Service) Alerts(ctx context.Context, userID, since string) ([]engine.Al
 	}
 	ts, ok := parseTimestamp(since)
 	if !ok {
-		return nil, invalid("since: expected an RFC 3339 timestamp with a time zone")
+		return nil, invalid(reasonSince)
 	}
 	lowerBound := ts.ceilMicrosecond()
 	return s.store.Alerts(ctx, userID, &lowerBound)
 }
 
 func (s *Service) Backtest(ctx context.Context, userID, ruleID string, days int) error {
-	if days < 1 {
-		return invalid("days: expected a positive integer")
+	if validate.Var(days, positiveTag) != nil {
+		return invalid(reasonDays)
 	}
 	rule, err := s.store.Get(ctx, userID, ruleID)
 	if err != nil {
 		return err
 	}
-	if err := requireRealSymbols(rule.Symbols, "backtests"); err != nil {
+	if err := requireRealSymbols(rule.Symbols, operationBacktest); err != nil {
 		return err
 	}
 	condition, err := compile(rule.Condition)
@@ -94,10 +95,10 @@ func (s *Service) Backtest(ctx context.Context, userID, ruleID string, days int)
 		return engine.ErrUnavailable
 	}
 	if condition.news {
-		return invalid("condition.news: news rules do not support backtests")
+		return invalid(reasonNewsReplay)
 	}
 	if condition.intraday != "" {
-		return invalid("%s: backtests require the 1day interval", condition.intraday)
+		return invalid(reasonIntradayReplay, condition.intraday)
 	}
-	return fmt.Errorf("%w: daily candles unavailable", engine.ErrUnavailable)
+	return fmt.Errorf(reasonNoCandles, engine.ErrUnavailable)
 }

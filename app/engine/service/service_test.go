@@ -71,6 +71,12 @@ func TestCreatePreservesRule(t *testing.T) {
 		threshold, crossing, deep, daily, stream, field, news,
 		`{"all":[` + constant + `,` + threshold + `]}`,
 		`{"any":[` + field + `,` + daily + `,` + threshold + `]}`,
+		indicator(`"name":"sma","interval":"1day","time_period":1.0`),
+		indicator(`"name":"sma","interval":"1min","time_period":3e0`),
+		indicator(`"name":"sma","interval":"1day","time_period":8.00e2`),
+		indicator(`"name":"t3ma","interval":"1day","v_factor":0.99999999999999999`),
+		indicator(`"name":"t3ma","interval":"1day","v_factor":10E-1`),
+		indicator(`"name":"t3ma","interval":"1day","v_factor":-0.00e1000000`),
 		indicator(`"name":"custom_name","interval":"1day","custom_param":[1,2],"series_type":"close"`),
 		indicator(`"name":"macd","interval":"1h","output":"macd_signal","fast_period":3,"slow_period":7,"signal_period":3`),
 		indicator(`"name":"bbands","interval":"1min","output":"middle_band","sd":0.5,"ma_type":"SMA"`),
@@ -81,7 +87,7 @@ func TestCreatePreservesRule(t *testing.T) {
 		store := new(ruleStore)
 		rule := engine.Rule{Symbols: []string{"AAPL", "EUR/USD"}, Condition: json.RawMessage(cond)}
 		id, err := New(store).Create(t.Context(), "user", rule)
-		if err != nil || id != "created" || store.user != "user" || !reflect.DeepEqual(store.rule, rule) {
+		if err != nil || id != "created" || store.user != "user" || !reflect.DeepEqual(store.rule, rule) || string(store.rule.Condition) != cond {
 			t.Errorf("create %s: id %q, err %v, stored %+v", cond, id, err, store.rule)
 		}
 	}
@@ -90,6 +96,16 @@ func TestCreatePreservesRule(t *testing.T) {
 func TestInvalidConditionPaths(t *testing.T) {
 	cases := []struct{ cond, path string }{
 		{`null`, "condition"},
+		{threshold + ` {}`, "condition"},
+		{threshold + `]`, "condition"},
+		{threshold[:len(threshold)-1], "condition"},
+		{strings.Replace(threshold, "100", "1e999999", 1), "condition.right.value"},
+		{strings.Replace(threshold, "100", "1e-999999", 1), "condition.right.value"},
+		{indicator(`"name":"custom","interval":"1day","extension":[{"x":1e999999}]`), "condition.right.indicator.extension"},
+		{indicator(`"name":"sma","interval":"1day","time_period":0.99999999999999999`), "condition.right.indicator.time_period"},
+		{indicator(`"name":"sma","interval":"1min","time_period":3.00000000000000001`), "condition.right.indicator.time_period"},
+		{indicator(`"name":"sma","interval":"1day","time_period":800.00000000000001`), "condition.right.indicator.time_period"},
+		{indicator(`"name":"t3ma","interval":"1day","v_factor":1.00000000000000001`), "condition.right.indicator.v_factor"},
 		{`{}`, "condition"},
 		{`{"any":[]}`, "condition.any"},
 		{`{"all":false}`, "condition.all"},
@@ -219,6 +235,7 @@ func TestSinceRoundsUpToDatabasePrecision(t *testing.T) {
 		assertInvalid(t, err, "since")
 	}
 }
+
 func TestParameterNamesAndProviderControls(t *testing.T) {
 	for _, key := range []string{"Name", "InterVal", "Output", "Time_Period", "APIkey", "api_key", "Symbol", "dp", "Format", "order", "start_date", "timeZone", "OutputSize", "include_ohlc"} {
 		raw := indicator(`"name":"sma","interval":"1day","` + key + `":"do-not-reflect-this-value"`)
@@ -240,5 +257,61 @@ func TestParameterNamesAndProviderControls(t *testing.T) {
 		if _, err := compile([]byte(indicator(params))); err != nil {
 			t.Error(err)
 		}
+	}
+}
+
+func TestTypedParametersAtServiceBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		key, value string
+	}{
+		{"series_type", "false"}, {"series_type", "[]"}, {"ma_type", "{}"}, {"ma_type", "12"},
+		{"sd", `"1"`}, {"sd", "null"}, {"centered", `"true"`}, {"multiplier", "1.5"},
+		{"multiplier", "1.00000000000000001"}, {"signal_period", "9007199254740992.1"},
+		{"time_period", "3." + strings.Repeat("0", 20000) + "1"}, {"v_factor", "-1e-999999"},
+		{"time_period", "0e1000000"}, {"v_factor", "1e999999"},
+		{"time_period", "[2]"}, {"signal_period", "false"}, {"v_factor", "1.01"}, {"acceleration", `"0.2"`},
+	} {
+		params := `"name":"bbands","interval":"1day","` + tc.key + `":` + tc.value
+		_, err := compile([]byte(indicator(params)))
+		assertInvalid(t, err, "condition.right.indicator."+tc.key)
+	}
+	for _, params := range []string{
+		`"name":"sma","interval":"1day","series_type":"volume","time_period":1`,
+		`"name":"dpo","interval":"1day","centered":false`,
+		`"name":"t3ma","interval":"1day","v_factor":0`,
+		`"name":"bbands","interval":"5min","sd":0.5,"ma_type":"EMA"`,
+	} {
+		if _, err := compile([]byte(indicator(params))); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+func TestLongIndicatorPeriods(t *testing.T) {
+	const params = `"name":"sma","interval":"1day","time_period":0.`
+	for _, tc := range []struct {
+		zeros  int
+		suffix string
+		valid  bool
+	}{
+		{9999, "1e100000", false},                   // 10^90000
+		{99999, "1e100000", true},                   // 1
+		{99999, "100000000000000001e100000", false}, // 1.00000000000000001
+	} {
+		raw := indicator(params + strings.Repeat("0", tc.zeros) + tc.suffix)
+		_, err := compile([]byte(raw))
+		if !tc.valid {
+			assertInvalid(t, err, "condition.right.indicator.time_period")
+		} else if err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+func TestSymbolValidationPaths(t *testing.T) {
+	assertInvalid(t, validateSymbols([]string{"A", "B", "C", "B"}), "symbols[3]: duplicate of symbols[1]")
+	for _, bad := range []string{"", " ", "EVAL:\t"} {
+		_, err := New(new(ruleStore)).Create(t.Context(), "u", engine.Rule{Symbols: []string{"A", bad}, Condition: []byte(threshold)})
+		assertInvalid(t, err, "symbols[1]")
 	}
 }

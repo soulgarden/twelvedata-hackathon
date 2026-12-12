@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -249,4 +250,135 @@ func TestQueryAndErrors(t *testing.T) {
 	cancel()
 	req := httptest.NewRequestWithContext(ctx, "GET", rules, nil)
 	response(t, h, req, 503)
+}
+
+func TestStrictJSONAndSafeErrors(t *testing.T) {
+	h := New(nil)
+	const secret = "synthetic-only"
+	for _, tc := range []struct{ path, body, field string }{
+		{rules, strings.Replace(ruleJSON, `"name":""`, `"name":"\uD800"`, 1), "name"},
+		{rules, strings.Replace(ruleJSON, `"name":""`, "\"name\":\"\xff\"", 1), "name"},
+		{rules, strings.Replace(ruleJSON, `"name":""`, `"name":"test\u0000"`, 1), "name"},
+		{rules, strings.Replace(ruleJSON, `"value":100`, `"value":-1E-999`, 1), "condition.any[0].right.value"},
+		{rules, strings.Replace(ruleJSON, `"price":{}`, `"indicator":{"name":"rsi","interval":"1day","extra":{"foo":2,"f\u006fo":1}}`, 1), "condition.any[0].left.indicator.extra.foo"},
+		{rules, strings.Replace(ruleJSON, `"price":{}`, `"indicator":{"name":"rsi","interval":"1day","extra":1e999}`, 1), "condition.any[0].left.indicator.extra"},
+		{rules, strings.Replace(ruleJSON, `"name":""`, `"name":{"apikey":"synthetic-only"}`, 1), "name"},
+		{rules, strings.Replace(ruleJSON, `"EVAL:A"`, `"EVAL:  "`, 1), "symbols[0]"},
+		{ticks, batch(tickJSON, strings.Replace(tickJSON, `"price":0`, `"price":0,"pr\u0069ce":11`, 1)), "ticks[1].price"},
+		{ticks, batch(tickJSON, strings.Replace(tickJSON, `"price":0`, `"api_key":"synthetic-only"`, 1)), "ticks[1].api_key"},
+		{ticks, batch(tickJSON, strings.Replace(tickJSON, `"price":0`, `"price":"synthetic-only"`, 1)), "ticks[1].price"},
+	} {
+		reason := request(t, h, "POST", tc.path, tc.body, 400)
+		if !strings.Contains(reason, tc.field) || strings.Contains(reason, secret) || strings.Contains(reason, "Schema:") {
+			t.Errorf("expected a safe error at %s, got %q", tc.field, reason)
+		}
+	}
+	req := httptest.NewRequest("POST", ticks, strings.NewReader(batch()))
+	req.Header.Add("Content-Type", "application/json")
+	req.Header.Add("Content-Type", "text/plain")
+	response(t, h, req, 415)
+}
+
+func TestOriginalRuleBytesAndNumberRange(t *testing.T) {
+	svc := new(stub)
+	h := New(svc)
+	const condition = `{"left": {"price":{}}, "op":"gt", "right":{"value":9007199254740993.000}}`
+	request(t, h, "POST", rules, `{"name":"","symbols":["EVAL:α/β","AAPL"],"condition":`+condition+`}`, 201)
+	if string(svc.rule.Condition) != condition || !reflect.DeepEqual(svc.rule.Symbols, []string{"EVAL:α/β", "AAPL"}) {
+		t.Fatalf("changed rule: symbols=%v condition=%s", svc.rule.Symbols, svc.rule.Condition)
+	}
+	prices := batch(strings.Replace(tickJSON, `"price":0`, `"price":0E-999`, 1), strings.Replace(tickJSON, `"price":0`, `"price":5e-324`, 1))
+	request(t, h, "POST", ticks, prices, 200)
+	if svc.ticks[0].Price != 0 || svc.ticks[1].Price != math.SmallestNonzeroFloat64 {
+		t.Fatalf("changed prices: %v", svc.ticks)
+	}
+}
+
+func TestRuleDepthLeavesRoomForListResponse(t *testing.T) {
+	checkRuleDepthRoundTrip(t, New(new(stub)))
+}
+
+func checkRuleDepthRoundTrip(t *testing.T, h http.Handler) {
+	t.Helper()
+	// Each group adds an object and an array. With the rule, comparison,
+	// left operand and price object, 4,997 groups use 9,998 containers.
+	rule := func(groups int, leaf string) string {
+		return `{"name":"deep","symbols":["AAPL"],"condition":` +
+			strings.Repeat(`{"all":[`, groups) + leaf + strings.Repeat(`]}`, groups) + `}`
+	}
+	const price = `{"left":{"price":{}},"op":"gt","right":{"value":1}}`
+	const field = `{"left":{"field":"statistics.value"},"op":"gt","right":{"value":1}}`
+	accepted := rule(4997, price)
+	request(t, h, "POST", rules, accepted, 201)
+	before := request(t, h, "GET", rules, "", 200)
+	if !strings.Contains(before, price) {
+		t.Fatal("missing comparison in deepest listable rule")
+	}
+	// The field operand uses one fewer container than price. Check 9,999
+	// and 10,000 levels separately to catch off-by-one errors.
+	for _, leaf := range []string{field, price} {
+		reason := request(t, h, "POST", rules, rule(4998, leaf), 400)
+		if !strings.Contains(reason, "condition") || !strings.Contains(reason, "9998") {
+			t.Fatalf("unhelpful depth error: %s", reason)
+		}
+	}
+	if after := request(t, h, "GET", rules, "", 200); after != before {
+		t.Fatal("a rejected rule changed the list")
+	}
+}
+
+func TestSymbolErrorsNameTheExpectedInput(t *testing.T) {
+	h := New(nil)
+	for _, tc := range []struct{ path, body, field, hint string }{
+		{ticks, batch(tick("AAPL", 1, 1)), "ticks[0].symbol", "EVAL:"},
+		{ticks, batch(tick("EVAL: ", 1, 1)), "ticks[0].symbol", "EVAL:"},
+		{rules, strings.Replace(ruleJSON, "EVAL:A", "  ", 1), "symbols[0]", "nonblank symbol"},
+		{rules, strings.Replace(ruleJSON, "EVAL:A", "EVAL: ", 1), "symbols[0]", "after EVAL:"},
+	} {
+		reason := request(t, h, "POST", tc.path, tc.body, 400)
+		if !strings.Contains(reason, tc.field) || !strings.Contains(reason, tc.hint) || strings.Contains(reason, `\S`) {
+			t.Errorf("expected %s and %s without a schema pattern, got %q", tc.field, tc.hint, reason)
+		}
+	}
+}
+
+// Ticks don't need the extra list envelope. At 10,000 levels the schema
+// must still report the bad field rather than the rule depth limit.
+func TestTickJSONDepth(t *testing.T) {
+	nested := strings.Repeat(`[`, 9997) + `0` + strings.Repeat(`]`, 9997)
+	body := batch(`{"extra":` + nested + `}`)
+	if reason := request(t, New(nil), "POST", ticks, body, 400); !strings.Contains(reason, "ticks[0].extra") {
+		t.Errorf("wrong tick error at decoder limit: %s", reason)
+	}
+}
+
+func TestNonStringSymbolErrors(t *testing.T) {
+	h := New(nil)
+	for _, symbol := range []string{"42", "{}"} {
+		body := strings.Replace(ruleJSON, `"EVAL:A"`, symbol, 1)
+		reason := request(t, h, "POST", rules, body, 400)
+		if !strings.Contains(reason, "symbols[0]") || !strings.Contains(reason, "string") || strings.Contains(reason, "EVAL:") {
+			t.Errorf("expected a string type error for %s, got %q", symbol, reason)
+		}
+	}
+}
+
+// The exponent cancels exactly 100,000 fractional places.
+func longDecimal(zeros int) string {
+	return "0." + strings.Repeat("0", zeros) + "1e100000"
+}
+
+func TestLongTickPrices(t *testing.T) {
+	svc := new(stub)
+	h := New(svc)
+	price := func(n string) string { return strings.Replace(tickJSON, `"price":0`, `"price": `+n+" ", 1) }
+	one := longDecimal(99_999)
+	request(t, h, "POST", ticks, batch(price(one), tickJSON, price("-"+one)), 200)
+	if len(svc.ticks) != 3 || svc.ticks[0].Price != 1 || svc.ticks[1].Price != 0 || svc.ticks[2].Price != -1 {
+		t.Errorf("wrong decoded prices: %+v", svc.ticks)
+	}
+	reason := request(t, h, "POST", ticks, batch(price(one), price(longDecimal(9_999))), 400)
+	if !strings.Contains(reason, "ticks[1].price") {
+		t.Errorf("missing overflow path: %s", reason)
+	}
 }

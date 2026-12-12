@@ -8,10 +8,16 @@ import (
 	"time"
 )
 
+const (
+	notFoundMessage    = "rule not found"
+	invalidMessage     = "invalid request"
+	unavailableMessage = "service unavailable"
+)
+
 var (
-	ErrNotFound    = errors.New("rule not found")
-	ErrInvalid     = errors.New("invalid request")
-	ErrUnavailable = errors.New("service unavailable")
+	ErrNotFound    = errors.New(notFoundMessage)
+	ErrInvalid     = errors.New(invalidMessage)
+	ErrUnavailable = errors.New(unavailableMessage)
 )
 
 type Rule struct {

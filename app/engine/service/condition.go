@@ -1,115 +1,162 @@
 package service
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"io"
 	"regexp"
 	"strings"
 )
 
+const (
+	keyCondition  = "condition"
+	keyNews       = "news"
+	groupAll      = "all"
+	groupAny      = "any"
+	keyLeft       = "left"
+	keyOp         = "op"
+	keyRight      = "right"
+	keyPrice      = "price"
+	keyValue      = "value"
+	keyField      = "field"
+	keyIndicator  = "indicator"
+	pathSeparator = "."
+	childPath     = ".%s[%d]"
+	intervalPath  = pathSeparator + keyIndicator + pathSeparator + keyInterval
+
+	nonemptyTag         = "min=1"
+	onePropertyTag      = "len=1"
+	emptyObjectTag      = "required,len=0"
+	identifierPattern   = `^[A-Za-z][A-Za-z0-9_]*$`
+	invalidIndexPattern = `^(?:0[0-9]+|[-+][0-9]+)$`
+)
+
 type condition struct {
-	root            *expression // Executable only when every operand resolves from prices and constants.
+	root            *expression // Only price and constant operands have a resolver today.
 	news            bool
 	price           bool
-	daily, intraday string // paths of the first operands selecting each clock
+	daily, intraday string // First dependency paths selecting each clock.
 }
 
+const (
+	reasonCondition = "condition: expected a JSON object with finite numbers"
+	reasonNews      = "condition.news: use only an empty object as the entire rule condition"
+	reasonMixed     = "%s: cannot mix daily data with %s in the same rule"
+	reasonNoClock   = "condition: include a price, indicator or field to select an evaluation context"
+)
+
 func compile(raw json.RawMessage) (*condition, error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
 	var obj map[string]any
-	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
-		return nil, invalid("condition: expected a JSON object with finite numbers")
+	if err := decoder.Decode(&obj); err != nil || obj == nil || decoder.Decode(new(json.RawMessage)) != io.EOF {
+		return nil, invalid(reasonCondition)
 	}
-	if news, ok := obj["news"]; ok {
+	if news, ok := obj[keyNews]; ok {
 		if len(obj) != 1 || !emptyObject(news) {
-			return nil, invalid("condition.news: use only an empty object as the entire rule condition")
+			return nil, invalid(reasonNews)
 		}
 		return &condition{news: true}, nil
 	}
 	var c condition
-	root, err := c.parse(obj, []byte("condition"))
+	root, err := c.parse(obj, []byte(keyCondition))
 	if err != nil {
 		return nil, err
 	}
-	if c.daily != "" && c.intraday != "" {
-		return nil, invalid("%s: cannot mix daily data with %s in the same rule", c.daily, c.intraday)
-	}
-	if c.daily == "" && c.intraday == "" {
-		if !c.price {
-			return nil, invalid("condition: include a price, indicator or field to select an evaluation context")
-		}
+	switch {
+	case c.daily != "" && c.intraday != "":
+		return nil, invalid(reasonMixed, c.daily, c.intraday)
+	case c.daily != "" || c.intraday != "":
+		return &c, nil
+	case !c.price:
+		return nil, invalid(reasonNoClock)
+	default:
 		c.root = root
+		return &c, nil
 	}
-	return &c, nil
 }
 
 func emptyObject(v any) bool {
-	m, ok := v.(map[string]any)
-	return ok && len(m) == 0
+	m, _ := v.(map[string]any)
+	return validate.Var(m, emptyObjectTag) == nil
 }
 
+const (
+	reasonNode               = "%s: expected all, any or a comparison"
+	reasonMixedGroup         = "%s.%s: cannot combine a group with other properties"
+	reasonEmptyGroup         = "%s.%s: expected a nonempty array"
+	reasonNestedNews         = "%s.news: news is allowed only as the entire rule condition"
+	reasonUnexpectedProperty = "%s.%s: unknown property, expected left, op and right"
+	reasonOperator           = "%s.op: expected one of %s, got %q"
+)
+
 func (c *condition) parse(input any, path []byte) (*expression, error) {
-	obj, ok := input.(map[string]any)
-	if !ok || len(obj) == 0 {
-		return nil, invalid("%s: expected all, any or a comparison", path)
+	obj, _ := input.(map[string]any)
+	if validate.Var(obj, nonemptyTag) != nil {
+		return nil, invalid(reasonNode, path)
 	}
-	for _, group := range []string{"all", "any"} {
-		raw, exists := obj[group]
-		if !exists {
-			continue
-		}
-		items, ok := raw.([]any)
-		if !ok || len(items) == 0 {
-			return nil, invalid("%s.%s: expected a nonempty array", path, group)
-		}
-		if len(obj) != 1 {
-			return nil, invalid("%s.%s: cannot combine a group with other properties", path, group)
-		}
-		expr := &expression{group: group, children: make([]*expression, len(items))}
-		for i, item := range items {
-			child, err := c.parse(item, fmt.Appendf(path, ".%s[%d]", group, i))
-			if err != nil {
-				return nil, err
+	for _, group := range []string{groupAll, groupAny} {
+		if raw, exists := obj[group]; exists {
+			if len(obj) != 1 {
+				return nil, invalid(reasonMixedGroup, path, group)
 			}
-			expr.children[i] = child
+			return c.parseGroup(raw, path, group)
 		}
-		return expr, nil
 	}
 	for key := range obj {
 		switch key {
-		case "left", "op", "right":
-		case "news":
-			return nil, invalid("%s.news: news is allowed only as the entire rule condition", path)
+		case keyLeft, keyOp, keyRight:
+		case keyNews:
+			return nil, invalid(reasonNestedNews, path)
 		default:
-			return nil, invalid("%s.%s: unknown property, expected left, op and right", path, key)
+			return nil, invalid(reasonUnexpectedProperty, path, key)
 		}
 	}
-	left, err := c.operand(obj["left"], string(path)+".left")
+	left, err := c.operand(obj[keyLeft], string(path)+pathSeparator+keyLeft)
 	if err != nil {
 		return nil, err
 	}
-	op, _ := obj["op"].(string)
+	op, _ := obj[keyOp].(string)
 	compare := operators[op]
 	if compare == nil {
-		return nil, invalid("%s.op: expected gt, gte, lt, lte, crosses_above or crosses_below, got %q", path, op)
+		return nil, invalid(reasonOperator, path, operatorNames, op)
 	}
-	right, err := c.operand(obj["right"], string(path)+".right")
+	right, err := c.operand(obj[keyRight], string(path)+pathSeparator+keyRight)
 	if err != nil {
 		return nil, err
 	}
 	return &expression{left: left, right: right, compare: compare}, nil
 }
 
+func (c *condition) parseGroup(raw any, path []byte, group string) (*expression, error) {
+	items, _ := raw.([]any)
+	if validate.Var(items, nonemptyTag) != nil {
+		return nil, invalid(reasonEmptyGroup, path, group)
+	}
+	expr := &expression{group: group, children: make([]*expression, len(items))}
+	for i, item := range items {
+		child, err := c.parse(item, fmt.Appendf(path, childPath, group, i))
+		if err != nil {
+			return nil, err
+		}
+		expr.children[i] = child
+	}
+	return expr, nil
+}
+
 var (
-	identifier   = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*$`)
-	invalidIndex = regexp.MustCompile(`^(?:0[0-9]+|[-+][0-9]+)$`)
+	identifier   = regexp.MustCompile(identifierPattern)
+	invalidIndex = regexp.MustCompile(invalidIndexPattern)
 )
 
 func validField(field string) bool {
-	name, suffix, ok := strings.Cut(field, ".")
+	name, suffix, ok := strings.Cut(field, pathSeparator)
 	if !ok || !identifier.MatchString(name) {
 		return false
 	}
-	for segment := range strings.SplitSeq(suffix, ".") {
+	for segment := range strings.SplitSeq(suffix, pathSeparator) {
 		if strings.TrimSpace(segment) == "" || invalidIndex.MatchString(segment) {
 			return false
 		}
@@ -117,48 +164,52 @@ func validField(field string) bool {
 	return true
 }
 
+const (
+	reasonOperand        = "%s: expected exactly one of price, value, indicator or field"
+	reasonUnknownOperand = "%s.%s: unknown operand, expected price, value, indicator or field"
+	reasonPrice          = "%s.price: expected an empty object"
+	reasonValue          = "%s.value: expected a finite number"
+	reasonField          = "%s.field: expected endpoint.path with nonempty segments and unsigned indices without leading zeros"
+)
+
 func (c *condition) operand(input any, path string) (operand, error) {
-	obj, ok := input.(map[string]any)
-	if !ok || len(obj) != 1 {
-		return operand{}, invalid("%s: expected exactly one of price, value, indicator or field", path)
+	obj, _ := input.(map[string]any)
+	if validate.Var(obj, onePropertyTag) != nil {
+		return operand{}, invalid(reasonOperand, path)
 	}
 	op := operand{path: path}
 	for key, raw := range obj {
 		switch key {
-		case "price":
+		case keyPrice:
 			if !emptyObject(raw) {
-				return operand{}, invalid("%s.price: expected an empty object", path)
+				return operand{}, invalid(reasonPrice, path)
 			}
 			c.price = true
 			op.resolve = func(price float64) float64 { return price }
-		case "value":
-			value, ok := raw.(float64)
+		case keyValue:
+			value, ok := finiteValue(raw)
 			if !ok {
-				return operand{}, invalid("%s.value: expected a finite number", path)
+				return operand{}, invalid(reasonValue, path)
 			}
 			op.resolve = func(float64) float64 { return value }
-		case "field":
+		case keyField:
 			field, _ := raw.(string)
 			if !validField(field) {
-				return operand{}, invalid("%s.field: expected endpoint.path with nonempty segments and unsigned indices without leading zeros", path)
+				return operand{}, invalid(reasonField, path)
 			}
-			if c.daily == "" {
-				c.daily = path + ".field"
-			}
-		case "indicator":
-			interval, err := validateIndicator(raw, path+".indicator")
+			c.daily = cmp.Or(c.daily, path+pathSeparator+keyField)
+		case keyIndicator:
+			interval, err := validateIndicator(raw, path+pathSeparator+keyIndicator)
 			if err != nil {
 				return operand{}, err
 			}
-			if interval == "1day" {
-				if c.daily == "" {
-					c.daily = path + ".indicator.interval"
-				}
-			} else if c.intraday == "" {
-				c.intraday = path + ".indicator.interval"
+			if interval == intervalDaily {
+				c.daily = cmp.Or(c.daily, path+intervalPath)
+			} else {
+				c.intraday = cmp.Or(c.intraday, path+intervalPath)
 			}
 		default:
-			return operand{}, invalid("%s.%s: unknown operand, expected price, value, indicator or field", path, key)
+			return operand{}, invalid(reasonUnknownOperand, path, key)
 		}
 	}
 	return op, nil

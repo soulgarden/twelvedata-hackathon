@@ -15,6 +15,19 @@ import (
 	"github.com/soulgarden/twelvedata-hackathon/app/engine/controller/api"
 )
 
+const (
+	internalError       = "internal server error"
+	parameterError      = "invalid path or query parameter"
+	missingRule         = "rule_id: rule not found"
+	serviceUnavailable  = "service unavailable"
+	storageUnavailable  = "storage unavailable"
+	requestPanic        = "request panic"
+	storageFailure      = "storage operation failed"
+	routeKey            = "route"
+	detectionFormat     = "2006-01-02T15:04:05.000000Z"
+	defaultBacktestDays = 30
+)
+
 type Service interface {
 	Create(context.Context, string, engine.Rule) (string, error)
 	List(context.Context, string) ([]engine.Rule, error)
@@ -31,20 +44,20 @@ func New(svc Service) http.Handler {
 	router.UseRawPath = true
 	router.UnescapePathValues = false
 	router.ContextWithFallback = true
-	router.Use(recoverRequest, validateRequest)
+	router.Use(recoverRequest, requestSchemas().validateRequest)
 
 	handler := api.NewStrictHandlerWithOptions(server{svc}, nil, api.StrictGinServerOptions{
 		RequestErrorHandlerFunc: func(c *gin.Context, _ error) {
-			fail(c, http.StatusBadRequest, "body: invalid JSON request")
+			fail(c, http.StatusBadRequest, invalidJSON)
 		},
 		HandlerErrorFunc: serviceError,
 		ResponseErrorHandlerFunc: func(c *gin.Context, _ error) {
-			fail(c, http.StatusInternalServerError, "internal server error")
+			fail(c, http.StatusInternalServerError, internalError)
 		},
 	})
 	api.RegisterHandlersWithOptions(router, handler, api.GinServerOptions{
 		ErrorHandler: func(c *gin.Context, _ error, status int) {
-			fail(c, status, "invalid path or query parameter")
+			fail(c, status, parameterError)
 		},
 	})
 	return router
@@ -60,8 +73,8 @@ func recoverRequest(c *gin.Context) {
 	defer func() {
 		if recover() != nil {
 			// Do not log request data, credentials, or the panic payload.
-			slog.Error("request panic", "route", c.FullPath())
-			fail(c, http.StatusInternalServerError, "internal server error")
+			slog.Error(requestPanic, routeKey, c.FullPath())
+			fail(c, http.StatusInternalServerError, internalError)
 		}
 	}()
 	c.Next()
@@ -72,13 +85,13 @@ func serviceError(c *gin.Context, err error) {
 	case errors.Is(err, engine.ErrInvalid):
 		fail(c, http.StatusBadRequest, err.Error())
 	case errors.Is(err, engine.ErrNotFound):
-		fail(c, http.StatusNotFound, "rule_id: rule not found")
+		fail(c, http.StatusNotFound, missingRule)
 	case errors.Is(err, engine.ErrUnavailable):
-		fail(c, http.StatusServiceUnavailable, "service unavailable")
+		fail(c, http.StatusServiceUnavailable, serviceUnavailable)
 	default:
 		// Storage errors may include the database URL or request values.
-		slog.Error("storage operation failed", "route", c.FullPath())
-		fail(c, http.StatusServiceUnavailable, "storage unavailable")
+		slog.Error(storageFailure, routeKey, c.FullPath())
+		fail(c, http.StatusServiceUnavailable, storageUnavailable)
 	}
 }
 
@@ -142,11 +155,11 @@ func detectionTime(t time.Time) string {
 	if t.Nanosecond()%1000 != 0 {
 		return t.UTC().Format(time.RFC3339Nano)
 	}
-	return t.UTC().Format("2006-01-02T15:04:05.000000Z")
+	return t.UTC().Format(detectionFormat)
 }
 
 func (s server) BacktestRule(ctx context.Context, req api.BacktestRuleRequestObject) (api.BacktestRuleResponseObject, error) {
-	days := 30
+	days := defaultBacktestDays
 	if req.Params.Days != nil {
 		days = *req.Params.Days
 	}
