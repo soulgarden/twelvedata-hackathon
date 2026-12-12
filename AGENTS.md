@@ -72,6 +72,7 @@ Design targets alone do not establish support.
   operators and data sources independently extensible. Introduce abstractions
   only for behavior used today. Preserve the architecture's transaction,
   recovery and credit limits. Document upstream replay limitations.
+  For L4/L5, follow the [disk history and checkpoint requirements](docs/architecture.md#l4-and-l5-targets).
 
 ## Safety
 

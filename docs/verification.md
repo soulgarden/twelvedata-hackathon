@@ -52,9 +52,9 @@ supply a local `TEST_DATABASE_URL`. Tests start their own engines and send
 | `make check` | Offline checks without a running database or provider. Verifies modules, OpenAPI, organizer fixtures, generated code, formatting, race tests, lint and Helm. |
 | `make check-local` | With PostgreSQL running, builds the binary, runs `check`, then integration tests, organizer validation and CRUD, and an injected crossing across two restarts. |
 | `make check-levels` | Runs `check-local` first, then the original runner against loopback REST and WebSocket fakes. Checks subscriptions, rearming and restart on the same storage. |
-| `make check-live-levels` | Builds a local engine with real Twelve Data feeds. Runs validation, CRUD, daily, stream and restart. This target runs separately from `check-local`. |
+| `make check-live-levels` | Builds a local engine with real Twelve Data feeds. See the [Makefile](../Makefile) for the default `LIVE_ONLY` sections. Stream includes restart. This target runs separately from `check-local`. |
 | `make check-live-levels LIVE_ONLY=daily` | Runs the daily section only. Skips stream and restart. |
-| `make check-live-levels LIVE_ONLY=stream` | Runs the stream section and restart. Neither focused run includes validation or CRUD. |
+| `make check-live-levels LIVE_ONLY=stream` | Runs the stream section and restart. The daily and stream shortcuts omit validation and CRUD. |
 
 The offline Go checks require empty output from `gofmt -l .`. In both Go
 modules, `CGO_ENABLED=1 go test -race ./...` and `golangci-lint run ./...`
@@ -77,25 +77,27 @@ HTTP even with real feeds. Neither local mode establishes public HTTPS access.
 
 ## Public checks and restart
 
-Use an authorized test deployment. The runner creates real rules and can
-consume provider credits. Confirm the HTTPS URL from outside the deployment
-and check clock skew before measuring latency. Set `BASE_URL` to the running
-engine's exact URL without credentials, query or fragment. Make also accepts
-HTTP for a test engine. Only external HTTPS establishes public reachability.
+Use only an approved public HTTPS test engine with real feeds. The runner
+creates rules and can spend credits. Confirm reachability from outside the
+deployment and check clock skew. Set `BASE_URL` to the exact approved HTTPS
+URL without credentials, query or fragment. Make also accepts HTTP, so check
+the scheme yourself. Keep provider credentials on the server.
 
-For each new run, use a fresh, empty, absolute `STATE_DIR` outside both
-checkouts. Use a real directory, never a symlink. Keep it private and out
-of Git. Retain the original `BASE_URL`, `EVAL_DIR` and `STATE_DIR` across
-shells for the restart phase.
+Run Make from the repository root. For each run, create a private, empty
+`STATE_DIR` outside both checkouts and Git. Use an absolute path, never a
+symlink. Keep the same `BASE_URL`, `EVAL_DIR` and `STATE_DIR` through restart.
+Unset both provider variables in every operator shell.
 
 ```sh
-EVAL_DIR="${EVAL_DIR:-../../twelvedata/hackathon-backend/evals}"
-STATE_DIR="$(mktemp -d)"
+unset TWELVEDATA_API_KEY TWELVEDATA_API_KEY_FILE
+EVAL_DIR=../../twelvedata/hackathon-backend/evals
+STATE_DIR="$(mktemp -d /tmp/engine-eval.XXXXXXXX)"
 ```
 
-**Choose one path.** The full public suite includes fundamentals, which the
-engine cannot yet evaluate. A failed suite stops both paths before the
-manual restart. Use the local stream check above for focused recovery tests.
+Choose one path below. **Stop on any failure**, even if the runner prints
+restart instructions. It can save `state.json` before reporting a failure.
+Make publishes `base-url` only on success. Never rename `base-url.pending`
+or reuse a failed run's directory.
 
 ### One interactive session
 
@@ -103,34 +105,55 @@ manual restart. Use the local stream check above for focused recovery tests.
 make check-full BASE_URL="$BASE_URL" EVAL_DIR="$EVAL_DIR" STATE_DIR="$STATE_DIR"
 ```
 
-This runs offline checks, then the full public suite. Wait for the prompt.
-Confirm the stream checks passed and state was saved. With authorization,
-send `SIGKILL` (`kill -9`) only to the test engine and relaunch it on the
-same storage and URL. Type `restarted` immediately after relaunch to start
-the restart check.
+This runs offline checks and the full public suite. At the Make prompt,
+follow the [restart procedure](#restart-and-cleanup) below.
 
 ### Separate commands
+
+For the full public suite, run the following command. Use `make check-all`
+with the same arguments to include offline checks first.
 
 ```sh
 make eval BASE_URL="$BASE_URL" EVAL_DIR="$EVAL_DIR" STATE_DIR="$STATE_DIR"
 ```
 
-Use `make check-all` with the same arguments in place of `make eval` to run
-offline checks first. Continue only on success, with passing stream checks,
-a nonempty `$STATE_DIR/state.json` and a matching `$STATE_DIR/base-url`.
-A failed run can leave `state.json` and `base-url.pending`. Make publishes
-`base-url` only after success. Start a new run with a fresh directory after
-a failure.
+### Public L2/L3 only
 
-With authorization, send `SIGKILL` only to the test engine. Relaunch with
-the same storage and URL, then immediately run the restart check.
+On `fc5fd78`, backtests with fields return `503`. The full suite therefore
+fails on fundamentals and stops before the restart check. On builds with
+field support, use the full suite first.
+
+To check L2/L3 separately with authorization, repeat the
+[setup](#public-checks-and-restart) with a fresh `STATE_DIR`. This one-time
+GNU Make override keeps the URL and directory checks and lets `make eval`
+append `--save-state`. It skips daily and fundamentals.
+
+```sh
+make eval BASE_URL="$BASE_URL" EVAL_DIR="$EVAL_DIR" STATE_DIR="$STATE_DIR" \
+  'runner=python3 "$$EVAL_DIR/run_evals.py" --cases "$$EVAL_DIR/public_cases.json" --url "$$BASE_URL" --only validation,crud,stream'
+```
+
+### Restart and cleanup
+
+Proceed only if `make eval` exits zero or `make check-full` prompts for restart.
+Confirm reachability, validation, CRUD and stream passed. Check that
+`$STATE_DIR/state.json` is nonempty and `$STATE_DIR/base-url` matches
+`BASE_URL` exactly. Keep the rules in place.
+
+With restart authorization, send `SIGKILL` (`kill -9`) only to the test
+engine and relaunch the same build on the same storage and URL. Immediately
+type `restarted` at the interactive prompt or, for either separate run,
+use the original settings without the override. Make rechecks the URL and
+state and passes `--after-restart` to the runner.
 
 ```sh
 make eval-restart BASE_URL="$BASE_URL" EVAL_DIR="$EVAL_DIR" STATE_DIR="$STATE_DIR"
 ```
 
-Keep the test rules through the restart check. After verification, delete
-only the rules created by your own runs, including any from failed attempts.
+After verification or a failed attempt, list rules for that run's test
+user and delete only IDs confirmed to belong to that run. The saved
+`user` identifies the account, but `state.json` lists only stream rules.
+Also check for validation, backtest and post-restart rules.
 
 ## Reading the results
 

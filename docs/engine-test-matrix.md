@@ -2,9 +2,12 @@
 
 [Guide](../README.md) · [Rule behavior](engine-semantics.md) · [Verification](verification.md)
 
-These cases describe expected behavior. Use the [acceptance checklist](verification.md#acceptance-checklist)
-to see what each level requires and [verification status](../README.md#verification-status)
-to see which checks ran on which build.
+[Public cases](#public-crosswalk) · [HTTP](#http-contract) · [Activation](#ownership-and-activation) · [Ticks](#injected-ticks-and-transactions) · [Daily replay](#daily-windows-and-replay) · [Coverage by level](#coverage-by-level)
+
+**Current implementation** describes code at `fc5fd78`. **Target** identifies
+expected behavior by level. **Open** flags unresolved questions. See the
+[acceptance checklist](verification.md#acceptance-checklist) for requirements
+and [verification status](../README.md#verification-status) for results by build.
 
 ## How to use this matrix
 
@@ -95,6 +98,9 @@ The fixtures cannot verify SPY's actual response, initialization from raw histor
 
 ## HTTP contract
 
+**Current implementation.** A create `503` can leave a committed rule.
+Check the owner's list before retrying. See [OWN-08](#ownership-and-activation).
+
 The brief requires public injection (B). The project also exposes user operations without authentication (S). Send only `Content-Type: application/json` on JSON writes. Expand `{u}` to the encoded user ID and `{r}` to the returned rule ID.
 
 | Operation | Method and path | Positive case |
@@ -154,6 +160,10 @@ Start from a valid create body. Mutate one location per run, including a deep, o
 
 ## Ownership and activation
 
+**Target (L1–L3).** Compare the commit boundary with the
+[current activation behavior](engine-semantics.md#ownership-and-activation)
+in the OWN-08 variants below.
+
 Use barriers around lookup, dispatch and commit to force each order. Check state after the response and after a restart. Public path scoping does not authenticate the caller.
 
 | ID | Priority | Layer | Basis | Input or schedule | Pass criterion or decision |
@@ -167,6 +177,33 @@ Use barriers around lookup, dispatch and commit to force each order. Check state
 | OWN-07 | P1 | I | S | Create a daily rule when d0 is closed at 101. Poll d0 twice, refresh a field, then d1=102 and d2=103 with a true daily gate. | Only d1 fires for `p > 100` with that gate. With d0=99 instead, `p ↑ 100` can fire at d1 from real prior context. |
 | OWN-08 | P0 | I | S | For a daily rule `all(p > 100,f > 0)`, d0 closes exactly at creation. Its arrival is delayed by a timeout until after d1. Both prices are above 100 and f is positive at each close. | Defer while the boundary is uncertain. Only d1 fires during ordered catch-up. A close must be strictly after creation. Repeat with creation immediately before d0 and expect d0 only. |
 | OWN-09 | P0 | I/R | S | Queue WebSocket 99. Create `p < 100` and `p ↑ 100`, queue 101, delete both, then queue 99,101. Keep proven continuity and drain only after deletion. Repeat with restart before draining durable work. | Membership follows receipt order. The first 99 supplies only the prior pair. No threshold alert. The crossing fires once at the first 101 with its original receipt and rule ID. Neither later tick targets either rule. |
+
+**OWN-08 · Daily SMA variant (I/R, no field).** Script a US stock with
+enough earlier closes at 99 to fill each requested history page. Return
+aligned SMA rows for `{"name":"sma","interval":"1day","time_period":2}`.
+Use `all(p > 100, SMA(2) > 0)` with d0=101 and d1=102. Time out the
+first fetch and deliver both settled closes after d1. Control the host
+clock and record commit, acknowledgment, `created_at`, cursor and alerts.
+
+- **Target (L1, S).** Commit exactly at d0 and expect d1 only. Commit
+  before d0 and expect d0 only.
+- **Current implementation.** A saved boundary at d0 gives d1 only.
+  A sample before d0 gives d0 only. Commit before d0 but delay the
+  acknowledgment until just after d0 and expect d1 only.
+- **Confirmed commit, failed timestamp write.** Sample before d0, fail the
+  separate update and expect `201`. With a provider key, let `ActiveRules`
+  retry between closes. The original sample survives and d0 fires. Repeat
+  with a crash before retry and restart between closes. `Migrate` fills the
+  NULL at recovery and only d1 fires.
+- **Lost commit reply, no crash.** Commit before d0, drop the database
+  acknowledgment and hold refresh until between closes. Expect `503`
+  and a listed rule. After reconciliation, the later start gives d1 only.
+  Repeat the experiment with a successful second POST. In each trial,
+  keep the first rule's retry between d0 and d1 and verify two distinct IDs.
+  If the second rule's start is saved **before d0**, it fires on d0 only
+  and the first rule fires on d1 only. If the second POST and its saved
+  start fall **after d0 closes and before d1**, both rules fire on d1.
+  A rolled-back first transaction leaves no first rule.
 
 ### Clock selection
 
@@ -198,6 +235,9 @@ For a complete pair define the sign of `left − right` by comparison. Above req
 
 ## Readiness and failed observations
 
+**Target (L4, L6).** Cold stream indicators and missing fields require
+evaluation support. See [current limits](engine-semantics.md#which-observations-count).
+
 A **cold** indicator has too few closed bars. Q4 makes its leaf false for `EVAL:`. A **missing** path needs a valid payload or explicit confirmation of no data. Under the project failure policy, an unavailable required input blocks the affected evaluation. Test all three even when another branch decides the Boolean result.
 
 | ID | Priority | Layer | Basis | Input or schedule | Pass criterion or decision |
@@ -218,6 +258,10 @@ A **cold** indicator has too few closed bars. Q4 makes its leaf false for `EVAL:
 | GAP-14 | P1 | I | S | After a disconnect, REST shows only 12:31=98 and 12:33=104 before WS 12:34=105. Test `SMA(2) > 100`. In one run prove 12:32 empty. In another leave coverage unknown, then recover 12:32=94. | With proven completeness skip 12:32 and fire at 105 with mean 101. Otherwise retain 105 pending until repair, then evaluate once with mean 99 and stay silent. Neither response proves tick adjacency. **Q** Which provider evidence establishes coverage? |
 
 ## Injected ticks and transactions
+
+**Current implementation.** Check price-only evaluation alongside the
+[intraday rule skip](engine-semantics.md#injected-batches).
+**Target (L4).** Include candles and indicator state once available.
 
 Use `{"ticks":[{"symbol":"EVAL:A","price":101,"timestamp":"2026-12-12T15:00:00Z"}]}` as a minimal batch. The supplied timestamp sets both the candle bucket and `triggered_at`. A per-symbol regression always returns 400 for the whole request, including within a minute or after restart. No injection regression is a candle correction. A rollback check compares every affected symbol's last accepted instant and sequence, open and closed bars, indicator state, previous pairs, armed flags, pending work and alerts against a control without the batch. Compare memory and durable state, then run a corrected continuation before and after restart in separate trials.
 
@@ -241,6 +285,11 @@ Use `{"ticks":[{"symbol":"EVAL:A","price":101,"timestamp":"2026-12-12T15:00:00Z"
 | INJ-16 | P0 | H/I/R | S | Commit A=99 at T. Race creation of `p ↑ 100` against `[A@+1=101,A@+0=98]`. After both finish, send A=101 at T. Repeat without the bad batch and kill immediately after creation, then resume at the same T. | Bad batch gives 400 at index 1 in either order. Only committed 99 seeds the crossing. Equal-time 101 fires exactly once, including after restart. No tentative pair or timestamp survives. |
 
 ## WebSocket and candles
+
+**Current implementation.** Invalid and quarantined frames have individual
+warnings and counters. **Target (L5).** WS-09 also calls for a surge warning.
+**Open.** Its threshold is undecided. Candle construction and warm-up are
+[L4 targets](engine-semantics.md#websocket-history-and-ticks).
 
 Q6 assigns candles by provider minute and uses WebSocket receipt for `triggered_at`. Capture receipt at ingress before any queue or warm-up. For Q3 parity compare ordered ticks and candle buckets. Check each feed's timestamp contract separately.
 
@@ -288,6 +337,9 @@ Q6 assigns candles by provider minute and uses WebSocket receipt for `triggered_
 
 ## WebSocket candle corrections
 
+**Current implementation.** Older minutes are recorded without evaluation.
+**Target (L4).** Test candle repair, recalculation and pair reconstruction below.
+
 COR-01 and COR-02 start with known older WebSocket minutes and existing closed candles. Score the **O** close updates under Q6 and the **S** project assertions separately. BAR-07 defines the project boundary and WS-06 tests it across symbols and restart. Regressing injection timestamps always follow INJ-04 and INJ-05.
 
 **Project decision (S).** Recompute affected candles and indicators in chronological order before the next dependent check. Independent price rules continue. Reconstruct both operands of each valid prior pair through its own tick, including a proven pre-activation tick. Preserve the current price, evaluation position, armed state and all stored alerts. A correction alone never runs ordinary evaluation or issues a retroactive alert. See [history and recovery](#correction-history-and-recovery) for COR-06 and COR-17. COR-12 through COR-14 use fixed arithmetic assumptions for comparison with a full recalculation. Provider initialization remains open (IND-13).
@@ -334,6 +386,10 @@ See LOAD-13 for a stalled consumer during rotation and LOAD-14 for a crash durin
 
 ## Indicators
 
+**Current implementation.** Daily values come from REST.
+**Target (L4).** Compute stream indicators incrementally.
+**Open.** Verify candidate formulas against the provider.
+
 See the [provider measurements](indicator-research.md) for evidence and limitations. For calculator probes use one tick at each bucket start and a final tick to close the last bucket. Repeat across all three intraday intervals. The seeded arithmetic examples isolate recurrence errors. Confirm actual seeds, smoothing, parameters and output precision against matching provider data before using them as acceptance criteria.
 
 **Parity (IND-01, IND-09).** To check the 0.5% target (B), use `abs(actual−ref)/abs(ref) <= 0.005` for nonzero references, including tiny signed values. For zero, report absolute error alongside provider precision. Never apply an epsilon to rule comparisons (S).
@@ -365,6 +421,13 @@ See the [provider measurements](indicator-research.md) for evidence and limitati
 
 ## Daily windows and replay
 
+**Brief (L1).** A [closed API candle for the symbol][daily-brief] defines a
+trading day. Use US trading days for stocks and every calendar day for
+crypto and forex. **Target (L1, S).** DAY-15 adds a stricter hold and
+`503` policy for missing required sessions. The brief specifies no such
+response for a presumed holiday or absent row. Cases with fields also
+require L6.
+
 | ID | Priority | Layer | Basis | Input or schedule | Pass criterion or decision |
 | --- | --- | --- | --- | --- | --- |
 | DAY-01 | P0 | H/I | F | Replay D01–D13 and F01–F03 over the pinned [windows](#public-crosswalk), preserving earlier context. Repeat with newest-first input. | Same per-case multiset in both orders. Thirty closed rows per symbol from Oct 30 for stocks and ETFs or Nov 12 for crypto and forex through Dec 11. No context alerts. |
@@ -384,6 +447,35 @@ See the [provider measurements](indicator-research.md) for evidence and limitati
 | DAY-15 | P1 | H/I | S | Check live and replay for `all(p ↑ 100,f > 0)`, f=1, with Monday=99 and Wednesday=102. Replay the last two closes. First prove Tuesday a venue holiday. Then make Tuesday a trading session with its row missing. Finally recover Tuesday=101. | Holiday gives Wednesday only. Missing required data gives 503 for the entire replay and leaves live Wednesday pending behind Tuesday. After repair live catch-up and replay fire only Tuesday. No fabricated holiday or close. |
 | DAY-16 | P1 | I/H | Q | After d0=99 receive conflicting unversioned d1 closes 98 and 101 with d2=102. Reverse the duplicates. Test `all(p ↑ 100,f > 0)` with f=1. | **S** While unresolved, hold live d1 and d2 and return 503 for replay. Confirm 98 and expect d2 only, or 101 and expect d1 only. **Q** Which evidence can resolve the conflict and when to escalate. |
 
+**DAY-15 · Daily SMA variant (H/I, no field).** Use the [OWN-08](#ownership-and-activation)
+daily SMA and warm history at 99. Activate `all(p ↑ 100, SMA(2) > 0)` before Monday.
+Commit Monday=99, then poll after Wednesday=102 settles. Replay `days=2`.
+Use fresh provider responses after each change. Start each trial with the
+Monday cursor. Compare live alerts and cursor with a separate replay.
+
+- **Target (L1, S).** A confirmed holiday gives Wednesday only. For a known
+  missing session hold Monday's cursor and return `503`. Restore Tuesday=101
+  with aligned indicators and expect Tuesday only on both paths.
+- **Current implementation, stock.** Omit Tuesday from both series.
+  Expect `200` with Wednesday only and a live Wednesday alert and cursor.
+  Add Tuesday=101 and recompute SMA. Fresh replay fires Tuesday only with
+  Monday as predecessor. Live retains Wednesday and skips late Tuesday.
+  Repeat replay alone with `p ↑ 100` for the same date shift.
+- **Current implementation, stock with mismatched dates.** Keep Tuesday's
+  closed SMA row (100) in the window but omit its price. Expect
+  `indexIndicator` to block catch-up at Monday and replay to return `503`.
+  Repeat with Tuesday=101 present but its required, warmed-up SMA row
+  missing. Expect `attach` to reject the gap with the same outcome.
+  Restore both rows and expect Tuesday only on both paths.
+- **Current implementation, crypto and forex.** Supply consecutive calendar
+  history through Wednesday except Tuesday, including weekend rows. Poll
+  after Wednesday settles and repeat replay after cache expiry. Expect a
+  stalled cursor, `503` on each replay checking the gap and credits spent
+  on new calls. Restore Tuesday or move the replay window, including warm-up
+  and predecessor, past the gap. Replay should then succeed. Moving the
+  replay window leaves the live cursor at Monday until Tuesday is restored.
+  See [L1 risks](engine-semantics.md#daily-data-and-replay).
+
 ### Live versus replay
 
 | ID | Priority | Layer | Basis | Input or schedule | Pass criterion or decision |
@@ -394,6 +486,9 @@ See the [provider measurements](indicator-research.md) for evidence and limitati
 | DIF-04 | P1 | U/I | S | Supply identical initial state, ordered logical events and resolved numeric pairs to stream and daily evaluation. Then start replay armed in the middle of a live true run. | Identical inputs match by logical position. In the second trial replay can fire on its first true day while live stays silent. Distinguish the changed initial state from a calculator error. |
 
 ## Fundamentals and earnings
+
+**Target (L6, L8).** These cases require field evaluation. Creation alone
+does not establish integration. See [execution limits](engine-semantics.md#fundamentals-and-earnings).
 
 | ID | Priority | Layer | Basis | Input or schedule | Pass criterion or decision |
 | --- | --- | --- | --- | --- | --- |
@@ -410,6 +505,8 @@ See the [provider measurements](indicator-research.md) for evidence and limitati
 | FLD-11 | P2 | H/I | S | For `any(x > 0,y > 0)` keep y=`"2"`. Vary x across `" 12 "`, `" -1.2e+2 "`, `"+1"`, `"01"`, `"NaN"`, `"Infinity"`, `"0x10"`, `"1e400"`, missing and a raw JSON number `1e400` in a successful response. Try `e.0` on `{"0":3,"y":"2"}` and `e.a.b` on `{"a.b":3,"y":"2"}`. | Accept finite representable numbers and strings matching JSON number grammar after trimming. The first two yield 12 and −120. The rest, including both paths, make the x comparison false with `null` at `condition.any[0].left`. Digits index arrays only and dots have no escape. Each fresh trial fires with y=2 even on overflow in x. Put `1e400` between valid fields 0 and 2 in the same object and reverse key order. Preserve both neighbors in the snapshot when referenced. |
 
 ## News
+
+**Target (L8).** Delivery and item deduplication remain unimplemented.
 
 Unless specified, give each item a stable ID and a publication time strictly after activation. Count by item, rule and symbol independently of ordinary rearming.
 
@@ -454,6 +551,11 @@ Use `SIGKILL` only on an authorized disposable test process. Restart with the sa
 | REC-15 | P2 | H/I | S | Only in the optional final stage (REC-14), hold a keyed `POST /eval/ticks` before commit. Send a concurrent identical retry from another client, then retry within 24 hours. Compare method and concrete path scopes in the model. | Scope by method, concrete path and key. Store identity and response atomically with the batch for 24 hours. The concurrent duplicate waits. Both retries receive the original result with a single batch execution. A changed price gives 409. **T** Abort before commit, restart and retry the key. No accepted batch or successful response survives rollback. **Q** Payload equivalence and whether to retain errors or allow immediate key reuse. See REC-07 for unkeyed retries. |
 
 ## Credits, load and failures
+
+**Current implementation.** The shared REST counter uses fixed UTC minutes.
+**Target (L5, L7).** Check stream load, tighter confirmed upstream limits,
+reset times and scheduling separately. **Open.** Verify provider windows,
+WebSocket charges and minimum shares.
 
 Use a virtual clock and one dispatch ledger for all callers sharing the key. For RATE-01, RATE-02, RATE-04 and RATE-06 give the double confirmed minute boundaries aligned to T. The brief specifies 610 credits per minute and a wait after `429` (B). The actual window model remains open (RATE-07). Run volume tests against doubles before any authorized live sample. The example sizes below make these probes reproducible.
 
@@ -505,6 +607,8 @@ Use a small independent reference evaluator. Enumerate short traces exhaustively
 
 ## Trader journeys
 
+**Target (L9).** Evaluate the trader workflow separately from API coverage.
+
 | ID | Priority | Layer | Basis | Input or schedule | Pass criterion or decision |
 | --- | --- | --- | --- | --- | --- |
 | UX-01 | P1 | M/H | B | Without writing JSON, build the brief's EUR/USD crossing above 1.085 with five-minute RSI(14) below 40. Reload, then feed prices 1.084,1.086,1.087 with ready RSI 35 in a test feed. | Trader can identify the saved symbol, grouping and interval in active rules and find one corresponding firing at tick 2. Confirm its receipt time for WebSocket or supplied timestamp for injection via API. |
@@ -553,6 +657,7 @@ For these cases and inline Q labels, see [Open questions and checks](engine-deci
 
 [Back to Verification](verification.md) · [Back to the guide](../README.md)
 
+[daily-brief]: https://github.com/twelvedata/hackathon-backend/blob/2e3823144cdefe625be24935c35fd06313dd95b6/README.md#data
 [brief]: https://github.com/twelvedata/hackathon-backend/blob/a2362a20684c62d310cec9b8fb655de5d6fabbf2/README.md
 [clarified]: https://github.com/twelvedata/hackathon-backend/blob/2e3823144cdefe625be24935c35fd06313dd95b6/README.md
 [checks]: https://github.com/twelvedata/hackathon-backend/blob/a2362a20684c62d310cec9b8fb655de5d6fabbf2/evals/README.md

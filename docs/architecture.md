@@ -4,6 +4,11 @@
 
 [First alert](#the-first-alert) · [WebSocket](#process-and-ownership) · [Recovery](#input-and-recovery) · [Daily data](#daily-evaluation) · [Credits](#shared-provider-budget) · [L4 and L5](#l4-and-l5-targets)
 
+**Current implementation (`fc5fd78`).** The walkthrough follows the Go
+service and PostgreSQL transactions at this revision. See
+[verification status](../README.md#verification-status) for tested builds.
+The [L4 and L5 targets](#l4-and-l5-targets) describe planned work.
+
 ## The first alert
 
 In the [guide's example](../README.md#trigger-a-crossing), the engine sees 99
@@ -41,12 +46,18 @@ flag that records a match belongs to one rule on that symbol.
    `triggered_at=2026-12-12T15:00:00.480Z`. The engine records `detected_at`
    when it finds the match. The snapshot is
    `{"condition.left":101,"condition.right":100}`.
+5. **Restart after the first 101 commits.** The next `EVAL:` batch loads
+   `price=101` from `engine_last_ticks` and `latched=true` from
+   `engine_rule_symbols`. Restart never replays the committed firing.
+   At another 101 the previous price is already above 100, so the
+   crossing is false and no second alert fires. That check
+   [saves `latched=false`](../app/engine/repository/queries/save_latches.sql)
+   and rearms the rule. A later 99 supplies the predecessor for a fresh
+   crossing at 101. See the [transition table](engine-semantics.md#when-an-alert-fires).
 
 The [schema](../app/engine/repository/schema.sql) indexes memberships by
-symbol. Each tick visits only its symbol's rules. Each flag records the
-whole condition. The [flag update](../app/engine/repository/queries/save_latches.sql)
-also saves a change back to false when the rule rearms. Deleting a rule
-leaves its alerts intact.
+symbol. Each tick visits only its symbol's rules. Each latch records the
+whole condition for one rule and symbol. Deletion leaves alerts intact.
 
 ## Process and ownership
 
@@ -76,15 +87,22 @@ returns `400` and leaves every symbol unchanged. A lost response can lead
 to repeat input on retry. [Keyed retries](engine-decisions.md#load-and-conditional-choices)
 remain optional after planned work.
 
+**Both feeds.** `prepare` and [`LiveBatch`](../app/engine/service/live.go)
+pass price-only conditions to `applyTick`. They skip the entire rule if
+it contains an intraday indicator, even under `any`. The latch stays
+unchanged and the tick is stored. Skipping alone never fails `/eval/ticks`.
+Unavailable required inputs can still cause `503`. A failed transaction
+rolls back the entire batch.
+
 **WebSocket prices.** Intake and evaluation commit separately.
 
 1. The [subscription handler](../app/engine/worker/stream_subscriptions.go)
-   routes prices for confirmed subscriptions. It skips malformed frames
-   and quarantines prices whose provider minute starts **more than 60
-   seconds** after receipt. Each rejection produces a warning and increments
-   a counter without advancing state. Exactly 60 seconds passes. This
-   check applies only to WebSocket prices.
-2. A single [writer](../app/engine/worker/stream.go)
+   applies the [frame checks](engine-semantics.md#websocket-history-and-ticks)
+   before queueing prices for confirmed subscriptions. Rejected frames
+   trigger warnings and increment counters without reaching the inbox.
+2. The [worker](../app/engine/worker/stream.go) uses one in-memory queue
+   of 4,096 ticks. When full, it blocks the shared socket reader. One
+   writer collects up to 128 ticks per 5 ms batch window and
    [appends batches](../app/engine/repository/queries/append_live.sql)
    in receipt order to `engine_live_ticks`. Each row includes an event ID,
    symbol, price, receipt time, provider minute, gap flag and rule revision.
@@ -92,11 +110,11 @@ remain optional after planned work.
    A crash can lose frames still in memory. Upstream replay is not guaranteed.
 3. [`ProcessLive`](../app/engine/repository/live.go) locks the
    [oldest pending rows](../app/engine/repository/queries/pending_live.sql)
-   in sequence order. A minute earlier than this symbol's greatest accepted
-   WebSocket minute marks a correction. The first minute and equal or later
-   minutes are ordinary. Other symbols, REST and wall time cannot advance
-   this boundary. Corrections advance the cursor without changing the last
-   price or evaluating rules. Ordinary prices reach `LiveBatch` and `applyTick`.
+   in sequence order. It compares each provider minute with the symbol's
+   greatest accepted WebSocket minute at that position. Only an earlier
+   minute is a correction. Corrections advance the cursor without changing
+   the last price, rebuilding candles or evaluating rules. Ordinary prices
+   reach `LiveBatch` and `applyTick`.
 4. The consumer [marks the rows](../app/engine/repository/queries/save_live.sql)
    ordinary or corrected and saves the cursor, minute, last tick and gap
    flag in `engine_last_ticks`. It commits these changes, rule flags and
@@ -104,9 +122,9 @@ remain optional after planned work.
    [inbox index](../app/engine/repository/live_schema.sql) covers rows
    where `is_correction` is still null.
 
-On restart the consumer drains pending rows even without a provider key.
-With a key the engine restores subscriptions concurrently. The first price
-on a new subscription marks a gap. A correction carries the gap forward
+On restart [the service](../cmd/serve.go) drains pending rows even without
+a provider key. With a key it restores subscriptions concurrently. The
+first price on a new subscription marks a gap. A correction carries it forward
 until the next ordinary tick. The gap itself leaves rule flags intact.
 With no proven predecessor, that tick can satisfy a threshold but can
 only seed a crossing. Committed injected history retains its predecessor
@@ -115,107 +133,111 @@ against the [30-second target](verification.md#acceptance-checklist).
 
 ## Daily evaluation
 
-At creation the engine checks the [daily catalog](../app/engine/service/catalog.go)
-locally. The [REST client](../app/marketdata/repository/daily.go) later
-fetches prices and distinct indicator requests outside a database transaction.
-It aligns closed candles and outputs by trading date and supplies up to one
-extra preceding session for crossings. The [daily evaluator](../app/engine/service/daily.go)
-uses the same `match` and snapshot code as ticks.
+Creation checks the [indicator catalog](../app/engine/service/catalog.go)
+locally. The [loader](../app/marketdata/repository/daily.go) fetches
+prices and distinct indicator requests outside a transaction. It aligns
+outputs by trading date and includes up to one preceding session for
+crossings. Live and replay share [`matchDaily`](../app/engine/service/daily.go),
+which calls the same `match` as ticks. At this revision `pollDaily` skips
+rules with fields and replay returns `503` for them. The
+[storage for field snapshots](../app/engine/repository/queries/save_daily.sql)
+is in place, but L6 evaluation is unavailable.
 
-- **Live.** `RunDaily` polls at startup and waits a minute between polls.
-  [`LiveHistory`](../app/marketdata/repository/live.go) tracks up to 4096
-  symbol windows. If the rule already covers the latest session or started
-  at or after its close, it skips REST until the next possible close plus
-  the settlement delay. If no new candle appears by then, it retries every
-  minute, including on unconfirmed holidays and during trading halts.
-  If the exchange's closing time is unknown, the engine leaves the live
-  closing price unavailable and retries after 15 minutes without guessing
-  a close time.
-  `catchUp` visits closes in date order after the [daily start time](engine-semantics.md#ownership-and-activation).
-  [`SaveDaily`](../app/engine/repository/daily.go) rechecks membership and
-  the saved date under the symbol lock, then commits the date, flag and
-  alerts together. A failed fetch leaves that symbol's date in place.
-- **Backtest.** Backtests bypass live polling windows.
-  `replay` starts each symbol's window with a private false
-  flag and returns results without writing live state. When the loader detects
-  missing required history, the whole request fails with `503`. See
-  [session coverage](engine-semantics.md#daily-data-and-replay) for gaps
-  the loader can miss.
+**Live checks.** With a provider key, `RunDaily` polls at startup and waits
+one minute after each pass. For each eligible rule and symbol, `catchUp`
+loads history. `dailyChecks` requires overlap with any saved date before
+advancing and evaluates later closes in order, strictly after the
+[daily start time](engine-semantics.md#ownership-and-activation).
+[`SaveDaily`](../app/engine/repository/daily.go) rechecks membership and
+the cursor under the symbol lock, then commits the date, latch and alerts
+together. A failed fetch leaves that cursor in place.
+
+**Session limits.** [`calendar.go`](../app/marketdata/repository/calendar.go)
+uses provider metadata to decide when a candle is final.
+
+| Instrument or metadata | Live behavior |
+| --- | --- |
+| Known venue and time zone | Match the MIC, or exchange if the MIC is absent, against the zone's venue list. Wait 15 minutes after the scheduled local close. Only selected US half days have early closes. An exceptional early close can delay evaluation and give the wrong `triggered_at`. |
+| Crypto or forex | Use the next local midnight plus two minutes, with UTC as the fallback for an omitted zone. Check for missing calendar days. |
+| Valid zone, unknown session | No live close time. Defer the symbol for 15 minutes when the polling window can be cached. |
+| Invalid zone, or missing zone without a fallback | Loading fails for live checks and replay. The special unknown-session pause does not apply. |
+
+[`LiveHistory`](../app/marketdata/repository/live.go) caches up to 4,096
+symbol windows. A rule already caught up or activated at or after the
+latest close can skip REST until the next possible close plus settlement.
+The deadline follows the last actual candle. For exchange sessions the
+calculation skips weekends only. If no new candle arrives, each subsequent
+poll can spend credits again, even on a holiday or during a halt. Symbols
+without room in the cache also remain eligible on every pass.
+
+**Replay.** `replay` uses `History` without live polling windows. With a
+valid zone but unknown session, it can use a trading date 15 minutes after
+the next local midnight. Each symbol starts privately armed. Replay writes
+no live rule state or alerts. [`closedWindow`](../app/marketdata/repository/parse.go)
+rejects an empty series. Detected gaps in required data fail the whole
+backtest with `503`. Missing stock or ETF sessions can escape both paths
+when the returned dates agree. See [daily coverage and targets](engine-semantics.md#daily-data-and-replay).
 
 ## Shared provider budget
 
-The [brief][data] allows 610 credits per minute across the engine.
-The [client](../app/marketdata/repository/client.go) reserves one credit
-before each outgoing REST call, including retries. The
-[cache](../app/marketdata/repository/cache.go) shares identical in-flight
-requests and reuses successful responses for up to a minute. A session
-close can invalidate them sooner.
+The [REST client](../app/marketdata/repository/client.go) reserves one
+credit per outgoing call, including retries. The [encoded request target](../app/marketdata/repository/request.go)
+groups indicator lines and keys the [cache](../app/marketdata/repository/cache.go).
+Identical concurrent requests share a fetch. Successful responses expire
+after a minute or sooner if a session becomes final.
 
-The [reservation query](../app/engine/repository/queries/credits.sql)
-locks one `engine_credits` row and reads the database clock. It counts
-**fixed UTC minutes**. Restart and clock rollback cannot replenish the
-budget. Exhaustion or a [recorded 429](../app/engine/repository/credits.go)
-blocks new reservations until the next UTC minute. A waiting caller must
-reserve again.
+[`TakeCredit`](../app/engine/repository/credits.go) enforces the
+[brief's allowance][data] of 610 credits in **fixed UTC minutes**. The
+[query](../app/engine/repository/queries/credits.sql) locks the single
+`engine_credits` row before reading the database clock. Restart preserves
+spending. The stored minute never moves backwards. Exhaustion or a recorded
+`429` blocks new reservations until the next UTC minute. After waiting,
+callers must reserve again.
 
-The provider's window and reset signals are still
-[open questions](engine-decisions.md#open-questions-and-checks).
-The [budget cases](engine-test-matrix.md#budget-and-scheduling) cover
-stricter confirmed limits, later resets and scheduling across workers.
-Future warm-up and repair requests share the same allowance.
+**Target (L7).** See [provider limits and scheduling](engine-semantics.md#shared-provider-budget),
+[budget cases](engine-test-matrix.md#budget-and-scheduling) and
+[open reset questions](engine-decisions.md#open-questions-and-checks).
+The local window does not establish the provider's reset time.
 
 ## L4 and L5 targets
 
-The [brief][levels] sets the targets for indicators and load. Until L4,
-both tick paths skip entire rules containing intraday indicators without
-changing their flags. This alone never causes a batch-wide `503` on
-`/eval/ticks`. Price-only rules still run and ticks are stored. Unavailable
-required data can still cause `503`, and transaction failures roll back
-the injected batch.
-The engine records WebSocket corrections without rebuilding candles.
+See the [brief][levels] and [acceptance checklist](verification.md#acceptance-checklist)
+for indicator coverage, accuracy and load criteria.
 
-**L4 indicators.** Buffer real ticks from subscription onward while fetching
-finalized `/time_series` history. Merge in receipt order, excluding current
-and future candles at each position. Apply each close once. A late snapshot
-must never undo a newer correction. Injected symbols use only their own
-ticks. On both feeds the next ordinary tick in a later interval closes the
-last populated candle before evaluation. Empty intervals and timers add
-nothing. Ignore stale connection and subscription callbacks. Keep independent
-rules running during warm-up and repair.
+**Target (L4).** Buffer real ticks from subscription onward while fetching
+finalized history. Process ticks in receipt order and reconcile candles by
+symbol, interval and start time. Ignore stale callbacks and keep independent
+rules moving. Injected symbols use only their own ticks. Follow
+the [warm-up rules](engine-semantics.md#websocket-history-and-ticks),
+[candle boundaries](engine-semantics.md#candle-changes-and-crossings)
+and [overlap examples](engine-test-matrix.md#warm-up-overlap).
+[Candidate calculations](indicator-research.md#candidate-calculations)
+and [near-zero comparisons](indicator-research.md#precision-near-zero)
+guide validation.
 
-Update SMA, EMA, RSI, MACD, BBANDS and ROC incrementally for `1min`, `5min`
-and `1h`. Compare with the API on identical closed candles within 0.5%.
-[Historical measurements](indicator-research.md#candidate-calculations)
-inform initialization. [Near-zero values](indicator-research.md#precision-near-zero)
-and the history needed for recovery still need live comparisons.
+Keep active calculation windows in memory, all candles accumulated during
+the hackathon in PostgreSQL and checkpoints on disk. Retain open candles
+and calculation state or enough history to reconstruct them. For an older
+correction, replay from a trusted point before the change. Rebuild affected
+candles, indicators and both previous operands before dependent checks
+resume. Preserve current price, position, latches and prior alerts.
+See [correction rules](engine-semantics.md#websocket-corrections) and
+[repair cases](engine-test-matrix.md#correction-history-and-recovery).
 
-For a correction, restore a trusted checkpoint before the change and
-recompute affected candles, indicators and both previous operands in
-order before dependent checks resume. Preserve current price, evaluation
-position, flags and past alerts. Keep open candles and calculation state
-or enough data to replay them. See the [overlap examples](engine-test-matrix.md#warm-up-overlap)
-and [repair cases](engine-test-matrix.md#correction-history-and-recovery).
-
-**L5 load.** Partition work by symbol, index rules in memory and share
-calculations. Keep memory bounded with hundreds of users and thousands
-of rules across a broad set of symbols. Compare firings against a reference
-trace for missing, extra and duplicate alerts. Measure the distribution and
-maximum of `detected_at − WebSocket receipt`, including queueing and recovery.
-Each alert must take less than one second. Injected timestamps cannot
-establish live latency.
+**Target (L5).** Partition work by symbol, index rules in memory and share
+calculations. Compare firings with a reference trace. Measure the distribution
+and maximum of `detected_at − WebSocket receipt`, including queueing and
+recovery. Injected timestamps cannot establish live latency.
 
 ### Overload and storage
 
-The [worker](../app/engine/worker/stream.go) queues up to 4,096 ticks and
-collects up to 128 per write with a 5 ms batch window. A full queue slows
-the socket reader. These settings are starting points for the
-[load tests](engine-test-matrix.md#credits-load-and-failures).
-
-Measure queue depth, oldest pending age, intake and processing rates,
+**Target (L5).** In [load tests](engine-test-matrix.md#credits-load-and-failures),
+measure queue depth, oldest pending age, intake and processing rates,
 commit latency, memory growth, disk headroom, gaps and reconnects.
-Use those measurements to choose queue and batch sizes, checkpoint
-frequency and history depth in memory and on disk. Warn before disk
-fills or latency reaches one second.
+Use the results to tune [queue and batch sizes](#input-and-recovery),
+checkpoint frequency and history depth in memory and on disk. Warn before
+disk fills or latency reaches one second.
+
 Keep a busy symbol or a REST `429` from blocking the shared reader.
 Apply backpressure at capacity. No finite buffer can absorb sustained
 overload, and slowing reads cannot pause the provider. Report gaps for

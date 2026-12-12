@@ -9,11 +9,9 @@ ticks and daily indicators on completed sessions. Price-only rules also
 support daily backtests. Backtests accept integer `days` from 1 to 4996
 (default 30). Invalid values return `400` with a reason.
 
-Rule creation can accept conditions that the engine cannot yet evaluate.
-Intraday indicators, fundamentals (including earnings) and news delivery
-are unavailable. Until L4, `/eval/ticks` skips each entire rule containing
-an intraday indicator, preserves its latch, evaluates price-only rules and
-stores the ticks. See [Verification status](#verification-status) for evidence by level.
+An accepted rule may use [unsupported features](#verification-status).
+`/eval/ticks` stores ticks and evaluates price-only rules. It skips each
+entire rule containing an intraday indicator and preserves its latch.
 
 ## Run locally
 
@@ -67,6 +65,11 @@ Each injection returns `{"accepted":1}`. Creation returns a `rule_id` and
 emits nothing. The last response contains one alert triggered at
 `2026-12-12T15:00:00.480Z`. The saved price of 99 supplies the preceding value.
 
+**If `POST /users/{user_id}/rules` returns `503`**, the rule may already
+have [committed](docs/engine-semantics.md#ownership-and-activation).
+Check `GET /users/{user_id}/rules` for the same user before retrying.
+A blind retry can create a duplicate rule.
+
 ## How the engine works
 
 - **Which rules see a tick?** An [indexed query](app/engine/repository/queries/load_rules.sql)
@@ -78,10 +81,10 @@ emits nothing. The last response contains one alert triggered at
   PostgreSQL commits alerts, state and progress together. Recovery resumes
   pending inputs from the committed inbox. Frames lost before commit may be
   unrecoverable. Retrying an injection after a lost response can repeat input.
-- **How are credits spent?** Each outgoing REST call, including a retry,
-  reserves one of 610 credits per UTC minute in PostgreSQL. Concurrent
-  identical requests share a fetch. The engine caches successful responses
-  for up to a minute. Exhaustion or a provider `429` blocks new reservations
+- **How are credits spent?** Each outgoing REST call, including retries,
+  reserves one of 610 credits per UTC minute in PostgreSQL. Identical
+  concurrent requests share a fetch. Successful responses stay cached for
+  up to a minute. Exhaustion or a provider `429` blocks new reservations
   until the next minute.
 
 ## Verify
@@ -93,15 +96,20 @@ or real feeds and how to check a public deployment.
 
 ## Verification status
 
-On 12 December 2026, both runs of `adc9bc3` passed validation **8/8**
-and CRUD **5/5** on isolated local HTTP and PostgreSQL instances.
-`make check-levels` used fake feeds. The original `run_evals.py` used real
-Twelve Data REST and WebSocket feeds. Detection latency across three live
-alerts was **12 ms median** and **13 ms maximum**. These results predate
-the intraday rule skip and the backtest window limit. Neither run tested
-load or public HTTPS.
+**These results apply only to `adc9bc3`.** Later builds changed intraday
+rule handling, backtest limits, daily polling, evaluation, REST requests
+and field handling. [Repeat both checks](docs/verification.md#local-checks)
+on the build you intend to report.
 
-| Level | Local evidence and limits |
+On 12 December 2026, the organizer's `run_evals.py` passed validation **8/8**
+and CRUD **5/5** twice on isolated local HTTP and PostgreSQL instances.
+One run used simulated feeds and the other used live Twelve Data REST and
+WebSocket feeds. On that build, the corresponding Make targets are
+`make check-levels` and `make check-live-levels`. Detection latency across
+three live alerts was **12 ms median** and **13 ms maximum**. Neither run
+tested load or public HTTPS.
+
+| Level | Local evidence and limits for that build |
 | --- | --- |
 | L1 Daily | **13/13** with fixtures and **13/13** with live REST. |
 | L2 Stream | **9/9** with simulated prices and **9/9** with live WebSocket prices. |
@@ -109,15 +117,14 @@ load or public HTTPS.
 | L4 Stream indicators | Intraday indicator execution unavailable. |
 | L5 Stream load | Memory and latency under load unverified. |
 | L6 Fundamentals | No field evaluation. |
-| L7 Daily load | Credit controls implemented. Throughput and freshness at scale unverified. |
+| L7 Daily load | Throughput and freshness at scale unverified. |
 | L8 Earnings and news | No earnings or news delivery. |
 | L9 UI | HTTP API only. |
 
-During the live L3 run on `adc9bc3`, an independent observer recorded an
-ETH/USD tick on the restored subscription **1.885 s** after the runner's
-`SIGKILL` and saw it marked as processed in PostgreSQL **1.936 s** after
-the same kill. All 20 rules and three alerts for the test
-user remained unchanged.
+In the live L3 run, an independent observer saw the restored ETH/USD
+subscription receive a tick **1.885 s** after `SIGKILL`. PostgreSQL marked
+it processed **1.936 s** after the kill. All 20 rules and three alerts for
+the test user remained unchanged.
 
 An independent calculation over 272 live BTC/USD, ETH/USD and EUR/USD
 ticks matched **21/21** alerts, including a repeat firing after ETH/USD
