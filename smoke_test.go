@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -129,10 +130,20 @@ func isolatedDatabaseURL(t *testing.T) string {
 
 func startEngine(t *testing.T, dsn, addr string) (*exec.Cmd, string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	return startEngineWith(t, 45*time.Second, addr, []string{"DATABASE_URL=" + dsn}, io.Discard)
+}
+
+// startEngineWith runs bin/engine with only env and HTTP_ADDR. A zero lifetime
+// keeps it until the test ends. Its log lines go to sink.
+func startEngineWith(t *testing.T, lifetime time.Duration, addr string, env []string, sink io.Writer) (*exec.Cmd, string) {
+	t.Helper()
+	ctx, cancel := t.Context(), context.CancelFunc(func() {})
+	if lifetime > 0 {
+		ctx, cancel = context.WithTimeout(ctx, lifetime)
+	}
 	t.Cleanup(cancel)
 	cmd := exec.CommandContext(ctx, "./bin/engine", "serve")
-	cmd.Env = []string{"DATABASE_URL=" + dsn, "HTTP_ADDR=" + addr}
+	cmd.Env = append(slices.Clone(env), "HTTP_ADDR="+addr)
 	// Own the pipe so cmd.Wait cannot close its read end during the drain.
 	logs, stderr, err := os.Pipe()
 	if err != nil {
@@ -155,6 +166,7 @@ func startEngine(t *testing.T, dsn, addr string) (*exec.Cmd, string) {
 	// Let the kernel select a port. Use only the listener reported by this child.
 	scanner := bufio.NewScanner(logs)
 	for scanner.Scan() {
+		_, _ = fmt.Fprintln(sink, scanner.Text())
 		_, fields, found := strings.Cut(scanner.Text(), "engine listening")
 		if !found {
 			continue
@@ -168,7 +180,7 @@ func startEngine(t *testing.T, dsn, addr string) (*exec.Cmd, string) {
 			(addr != "127.0.0.1:0" && addr != bound) {
 			t.Fatalf("unexpected engine listener, requested %s", addr)
 		}
-		go func() { _, _ = io.Copy(io.Discard, logs) }()
+		go func() { _, _ = io.Copy(sink, logs) }()
 		return cmd, bound
 	}
 	if err := scanner.Err(); err != nil {

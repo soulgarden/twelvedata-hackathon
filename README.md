@@ -1,41 +1,38 @@
 # Twelve Data alert engine
 
-Run a local Go API to create, list and delete rules, inject `EVAL:` prices and
-read alerts from PostgreSQL. Only price and constant expressions execute today.
-See the [OpenAPI contract](api/openapi.yaml), [evaluation semantics](docs/engine-semantics.md)
-and [target architecture](docs/architecture.md) for the wider design.
+Create per-user rules, backtest daily closes and read alerts through the
+[HTTP API](api/openapi.yaml). Rules combine comparisons and crossings with
+nested `all` and `any`. One Go process uses one PostgreSQL database.
 
 ## Run locally
 
-Use Go 1.26+, Make and Docker Compose v2. Run both commands from the repository root.
+Use Go 1.26+, GNU Make and Docker Compose v2. From the repository root, start
+without provider access by leaving `TWELVEDATA_API_KEY` **unset**.
 
 ```sh
+unset TWELVEDATA_API_KEY
 make db-up
 make run
 ```
 
-Compose starts PostgreSQL 17 on `127.0.0.1:55432`. The service initializes its
-schema and listens on `http://127.0.0.1:18080`. It has no authentication.
-Keep the development database and API on loopback. No provider key is needed.
+PostgreSQL 17 listens on `127.0.0.1:55432`. The engine initializes its schema
+and serves `http://127.0.0.1:18080` without authentication. Offline, you can
+manage rules, inject `EVAL:` prices and read alerts. The engine can still
+drain previously committed WebSocket inputs. Daily backtests need REST data.
 
-Set `POSTGRES_PORT` for both commands to change the database port. `make run`
-runs `go run . serve` and supplies local defaults for `DATABASE_URL` and
-`HTTP_ADDR`. Override either in the environment. `make build` produces
-`bin/engine`. Running `bin/engine serve` directly requires `DATABASE_URL`.
-Use `make db-status` to inspect PostgreSQL. Stop the API with Ctrl+C and run
-`make db-down` to stop Compose. The named database volume survives shutdown.
+To enable daily REST requests and WebSocket subscriptions, have your secret
+manager supply `TWELVEDATA_API_KEY` in the engine environment and restart
+with `make run`. An explicitly empty or blank value fails startup. Keep the
+key and any secret file path out of command lines, logs and the repository.
+Make rejects command-line assignments for both credential variables.
+It builds a temporary executable and passes the key only to the engine.
 
-Make generates the ignored Go API bindings as needed for `run`, `build`, `test`,
-`lint` and `check`. The inputs are the tracked [contract](api/openapi.yaml),
-[generator config](api/oapi-codegen.yaml) and Go module files. On a fresh
-clone run `make generate` before invoking Go commands directly.
-
-## Container and Kubernetes
-
-`make image` builds `twelvedata-hackathon:local` for Linux amd64.
-`make helm-template` prints the planned release in namespace `example`.
+Override `POSTGRES_PORT` for both commands or set `DATABASE_URL` and
+`HTTP_ADDR` for the engine. Stop with Ctrl+C and `make db-down` to retain
+the database volume. `make build` produces `bin/engine`. Running
+`bin/engine serve` requires `DATABASE_URL`. Make generates Go bindings as
+needed. Run `make generate` before direct Go commands on a fresh clone.
 See [Run locally with Docker](docs/deployment.md).
-The public URL `hackathon.soulgarden.pro` is unverified.
 
 ## Trigger a crossing
 
@@ -64,93 +61,76 @@ Each injection returns `{"accepted":1}`. Creation returns a `rule_id` and
 emits nothing. The last response contains one alert triggered at
 `2026-12-12T15:00:00.480Z`. The saved price of 99 supplies the preceding value.
 
-## Current behavior and limits
+## Evaluation and recovery
 
-- Send UTF-8 JSON with `Content-Type: application/json`. POST bodies over 4 MiB
-  return `413`. Use exact case for JSON keys and known indicator parameters.
-  The engine reserves provider request controls such as `symbol`, `exchange`,
-  `outputsize`, dates, format and credentials regardless of case.
-- Rule creation accepts up to 9,998 nested JSON objects and arrays, counting
-  the outer object. Deeper requests return `400`. This leaves room for the
-  response object and `rules` array when listing rules within the 10,000-level
-  limit of Go's `encoding/json`.
-- The engine checks indicator parameter bounds and integer requirements
-  before rounding to `float64`. For an integer period, `3.0` and `3e0` are
-  valid. The fractional value `3.00000000000000001` returns `400`.
-- Create, delete and injection acquire PostgreSQL transaction advisory locks
-  for affected symbols in sorted lock-key order. An indexed lookup in
-  `engine_rule_symbols` loads only rules matching the batch's symbols.
-  Each tick checks its symbol's rules, including nested `all` and `any`.
-- A rule fires once when its whole condition becomes true for a symbol and
-  rearms on false. The batch saves tick history, last prices, rule states
-  and alerts in one transaction. Alert writes use `COPY` in groups of up to
-  256 rows. Success follows commit. Equal timestamps remain distinct in input
-  order. A timestamp regression rejects the entire batch with `400`. Retrying
-  a request after a lost response can repeat input.
-- Deletion retains alerts. Injected history has no automatic cleanup. Omit
-  `since` to list all alerts or supply an inclusive lower bound on `detected_at`.
-  Poll with overlapping windows and deduplicate by `alert_id` because concurrent
-  transactions can commit out of detection order.
-- Validation and storage cover more rules than execution. If any matching
-  rule requires an indicator, the entire injected batch returns `503` without
-  applying ticks. Eligible backtests return `503` until daily data is available.
-  Backtests of `EVAL:`, intraday or news rules return `400`.
+- **Price streams.** Users share a WebSocket subscription per real symbol.
+  `EVAL:` symbols receive injected ticks only. An indexed
+  [lookup](app/engine/repository/queries/load_rules.sql) loads rules for the
+  batch's symbols. Each tick checks only its symbol's rules. WebSocket inputs
+  carry the rule revision active at receipt.
+- **Daily data.** Rules with daily indicators run on completed sessions.
+  Backtests replay closed candles in date order with independent state, also
+  for price-only rules. Missing required data returns `503` for the whole
+  backtest. Backtests reject `EVAL:`, intraday indicators and news with `400`.
+- **Duplicate prevention.** Each rule and symbol fires once when the whole
+  condition becomes true and rearms only on false. PostgreSQL commits alerts,
+  state and processing progress together. Restart resumes pending inputs from
+  the committed WebSocket inbox. Frames lost before commit may be unrecoverable.
+  After a gap, the first price seeds crossing history without rearming on the gap.
+- **Injected batches.** Success follows commit. Equal timestamps are distinct
+  events in input order. A timestamp regression rejects the entire batch with
+  `400`. Retrying after a lost response can repeat input. An injected batch
+  requiring intraday indicators returns `503`.
+- **Alert reads.** Deletion retains alerts. The `since` filter includes its
+  lower bound on `detected_at`. Overlap polls and deduplicate by `alert_id`
+  because transactions can commit out of detection order.
+- **REST credits.** Each outgoing request, including retries, reserves one
+  credit from a shared PostgreSQL budget of 610 per UTC minute. Identical
+  concurrent requests share a fetch. Successful responses are cached for up
+  to a minute. Exhaustion or a provider `429` blocks new reservations until
+  the next minute. Failed daily work keeps its place for the next poll.
+
+See [evaluation semantics](docs/engine-semantics.md) for details.
 
 ## Verify
 
-Checks also require a C compiler for the race detector, `golangci-lint`,
-Python 3.8+, Helm, Mike Farah's `yq` v4 and the organizer's [public checks](https://github.com/twelvedata/hackathon-backend/tree/2e3823144cdefe625be24935c35fd06313dd95b6/evals).
-`EVAL_DIR` defaults to `../../twelvedata/hackathon-backend/evals`. Export it
-if your organizer checkout lives elsewhere.
+Checks use a C compiler for the race detector, `golangci-lint`, Python 3.8+,
+Helm, Mike Farah's `yq` v4 and the organizer's [public checks](https://github.com/twelvedata/hackathon-backend/tree/2e3823144cdefe625be24935c35fd06313dd95b6/evals).
+Override `EVAL_DIR` if they are outside `../../twelvedata/hackathon-backend/evals`.
+For all targets below except `make check`, first run `make db-up` or supply
+a local `TEST_DATABASE_URL` on `127.0.0.1`. Tests start their own engines.
 
-| Command | Scope |
+| Command | Coverage |
 | --- | --- |
-| `make generate` | Regenerate strict Gin bindings and types after editing OpenAPI. |
-| `make check-helm` | Run strict Helm lint and test rendered manifests locally. |
-| `make check` | Check Go modules, contract and fixtures, generated code, formatting, race tests, lint and Helm without a running database, engine or cluster. |
-| `make check-local` | After `make db-up`, build the binary, run `check`, then PostgreSQL integration tests and a [restart smoke test](smoke_test.go) in temporary schemas. |
+| `make check` | Modules, OpenAPI, fixtures, generated code, formatting, race tests, lint and Helm. No running database or provider required. |
+| `make check-local` | Builds the engine, runs `check`, then PostgreSQL integration tests and an injected-tick restart smoke test in temporary schemas. |
+| `make check-levels` | Runs `check-local`, then the original organizer runner against loopback REST and WebSocket fakes, including a `SIGKILL` restart. |
+| `make check-live-levels` | Starts a local engine with real Twelve Data feeds. Runs validation, CRUD, daily, stream and restart checks. Spends provider credits. |
 
-Keep Compose running during `make check-local`. The target uses the Compose
-database by default and accepts a local `TEST_DATABASE_URL` on `127.0.0.1`.
-The smoke test starts its own process on a free port.
-It runs the organizer's reachability, validation and CRUD sections, then
-sends `SIGKILL` twice to that child across restarts. It checks the crossing
-across the first restart and the saved rule, unchanged alert and absence of
-a duplicate at 102 across the second. It then verifies graceful shutdown via
-`SIGTERM`.
+The live harness accepts either `TWELVEDATA_API_KEY` or `TWELVEDATA_API_KEY_FILE`
+in the environment. The latter must point to a private file outside the
+repository. Only the harness reads the file and passes the key to its engine.
+Build tools, offline tests and Python checks receive neither variable. Use `LIVE_ONLY=daily` to
+skip stream and restart, or `LIVE_ONLY=stream` for stream and restart only.
 
-**Local result before Helm.** `make check-local` passed from a clean Git archive
-of `9f7998e` with Go 1.27.3 on darwin/arm64. Static checks covered 29 public
-cases. The organizer subset passed 14/14 (reachability 1/1, validation 8/8,
-CRUD 5/5). Both `SIGKILL` restarts, `SIGTERM` shutdown and race tests passed.
-Lint reported no issues.
+## Verification status
 
-`make check-full` targets a separately running test service. It creates real
-rules and runs the full public suite, including daily and live stream checks.
-Set `BASE_URL` to the test URL and `STATE_DIR` to a fresh absolute directory
-outside both checkouts. After a successful run it prompts for a manual
-restart with the same storage and URL before checking recovery. The current
-local build lacks the required data feeds.
+On 12 December 2026, the original `run_evals.py` passed validation **8/8**
+and CRUD **5/5** in both local runs on a working tree based on `43473bf`
+with uncommitted L1–L3 changes. Both used local HTTP and PostgreSQL.
+`make check-levels` used loopback REST and WebSocket fakes.
+`make check-live-levels` used real Twelve Data REST and WebSocket feeds.
+The small live run recorded **9 ms median** and **11 ms maximum** detection
+latency. Neither run tested load or public HTTPS.
 
-## Competition status
-
-No completed level is claimed. This build makes no Twelve Data calls and
-spends no credits. The shared 610-credit/minute budget remains planned.
-
-The [WebSocket plan](docs/architecture.md#overload-and-storage) separates
-durable intake from per-symbol processing. Benchmark batched PostgreSQL inbox
-writes first. Replace the inbox with a single local segmented journal only
-if measurements show intake is the bottleneck. Keep hot state in RAM and
-history and checkpoints on disk. Intake and load testing are still pending.
-
-| Level | Current scope and missing evidence |
+| Level | Local evidence and limits |
 | --- | --- |
-| L1 Daily | Rule validation only. No REST candles, daily evaluation or replay. |
-| L2 Stream | Injected price rules only. No live WebSocket or public HTTPS verification. |
-| L3 Restart | Local injected-tick restart test only. Live recovery within 30 seconds unverified. |
-| L4 Indicators | Parameter checks only. No candles, warm-up or indicator computation. |
-| L5 Stream load | Indexed symbol lookup. No live load or latency measurements. |
-| L6 Fundamentals | Field syntax only. No provider data or evaluation. |
-| L7 Daily load | No daily scheduling, credit accounting or retry handling. |
-| L8 Earnings and news | Rule validation only. No polling or delivery. |
+| L1 Daily | **13/13** with fixtures and **13/13** with live REST. |
+| L2 Stream | **9/9** with simulated prices and **9/9** with live WebSocket prices. |
+| L3 Restart | **3/3** in each run after `SIGKILL` and recovery on the same storage. The runner waits before testing a new rule, so the exact recovery time remains unverified. |
+| L4 Stream indicators | Intraday indicator execution unavailable. |
+| L5 Stream load | Memory and latency under load unverified. |
+| L6 Fundamentals | No field evaluation. |
+| L7 Daily load | Credit controls implemented. Throughput and freshness at scale unverified. |
+| L8 Earnings and news | No earnings or news delivery. |
 | L9 UI | HTTP API only. |

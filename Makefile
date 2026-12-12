@@ -1,3 +1,22 @@
+# Command-line assignments propagate through MAKEFLAGS. Accept secrets only
+# from the environment, and preserve the difference between unset and empty.
+ifneq ($(filter command,$(origin TWELVEDATA_API_KEY) $(origin TWELVEDATA_API_KEY_FILE)),)
+$(error Supply Twelve Data credentials through the environment only)
+endif
+ifneq ($(origin TWELVEDATA_API_KEY),undefined)
+run check-live-levels: export TWELVEDATA_API_KEY := $(value TWELVEDATA_API_KEY)
+endif
+ifneq ($(origin TWELVEDATA_API_KEY_FILE),undefined)
+check-live-levels: export TWELVEDATA_API_KEY_FILE := $(value TWELVEDATA_API_KEY_FILE)
+endif
+
+# Check origin first. GNU Make 3.81 defines missing variables on unexport.
+unexport TWELVEDATA_API_KEY TWELVEDATA_API_KEY_FILE
+
+# Target exports also reach prerequisites on GNU Make 3.81. Keep these two
+# targets prerequisite-free and clear credentials before invoking build tools.
+clear_credentials = unset TWELVEDATA_API_KEY TWELVEDATA_API_KEY_FILE
+
 EVAL_DIR ?= ../../twelvedata/hackathon-backend/evals
 export EVAL_DIR BASE_URL STATE_DIR
 
@@ -12,7 +31,7 @@ CHART := helm/twelvedata-hackathon
 # Include the service as soon as its module exists.
 GO_MODULES := tools/contractcheck $(dir $(wildcard go.mod))
 
-.PHONY: help check check-local check-mod check-contract check-fmt check-generated test integration-test lint
+.PHONY: help check check-local check-levels check-mod check-contract check-fmt check-generated test integration-test lint
 .PHONY: build run db-up db-down db-status generate check-all check-full eval eval-restart
 .PHONY: image helm-lint helm-template check-helm
 
@@ -31,6 +50,8 @@ help:
 	@echo 'make check          Run offline Go, contract and Helm checks'
 	@echo 'make check-helm     Lint and test rendered manifests offline (Helm, yq v4, Python 3)'
 	@echo 'make check-local    Run check, PostgreSQL tests and binary restart smoke after db-up'
+	@echo 'make check-levels   Run check-local, then L1-L3 with the organizer runner on local market fakes'
+	@echo 'make check-live-levels  Local engine, live Twelve Data (key via environment or file, optional LIVE_ONLY=daily or stream)'
 	@echo 'make check-mod      Verify dependencies and require tidy Go module files'
 	@echo 'make check-contract Validate OpenAPI and organizer fixtures (override EVAL_DIR)'
 	@echo 'make check-fmt      Require clean gofmt output'
@@ -51,7 +72,7 @@ check: check-generated
 check-mod check-fmt test lint: $(GENERATED_API)
 endif
 
-run build integration-test: $(GENERATED_API)
+build integration-test: $(GENERATED_API)
 
 # Restrict the combined check to loopback before any package opens a pool.
 define validate_local
@@ -66,7 +87,29 @@ check-local: export guard = $(validate_local)
 check-local: build
 	@python3 -c "$$guard"
 	@$(MAKE) check
-	@$(MAKE) integration-test ENGINE_SMOKE=1
+	@$(MAKE) integration-test ENGINE_SMOKE=1 ENGINE_LEVELS=
+
+# Opt-in: about three minutes with the organizer's unchanged waits and a SIGKILL restart.
+check-levels: export TEST_DATABASE_URL ?= $(LOCAL_DATABASE_URL)
+check-levels: export guard = $(validate_local)
+check-levels: export CGO_ENABLED = 1
+check-levels: check-local
+	@python3 -c "$$guard"
+	ENGINE_LEVELS=1 go test -race -v -count=1 -timeout 20m -run '^TestLevels$$' .
+
+# Pass credentials only to the test harness and its engine, never to the build or Python.
+.PHONY: check-live-levels
+check-live-levels: export TEST_DATABASE_URL ?= $(LOCAL_DATABASE_URL)
+check-live-levels: export guard = $(validate_local)
+check-live-levels: export LIVE_ONLY ?= validation,crud,daily,stream
+check-live-levels: export CGO_ENABLED = 1
+check-live-levels:
+	@$(clear_credentials); python3 -c "$$guard"
+	@$(clear_credentials); $(MAKE) build
+	@set -e; tmp=$$($(clear_credentials); mktemp -d); \
+	trap '$(clear_credentials); rm -f "$$tmp/live.test"; rmdir "$$tmp"' EXIT; \
+	($(clear_credentials); go test -race -c -o "$$tmp/live.test" .); \
+	"$$tmp/live.test" -test.v -test.timeout=20m -test.run '^TestLiveLevels$$' -live-levels
 
 db-up:
 	docker compose up --detach --wait --wait-timeout 60 postgres
@@ -80,7 +123,11 @@ db-status:
 run: export DATABASE_URL ?= $(LOCAL_DATABASE_URL)
 run: export HTTP_ADDR ?= 127.0.0.1:18080
 run:
-	go run . serve
+	@$(clear_credentials); $(MAKE) $(GENERATED_API)
+	@set -e; tmp=$$($(clear_credentials); mktemp -d); \
+	trap '$(clear_credentials); rm -f "$$tmp/engine"; rmdir "$$tmp"' EXIT; \
+	($(clear_credentials); go build -o "$$tmp/engine" .); \
+	"$$tmp/engine" serve
 
 build:
 	mkdir -p bin
@@ -127,7 +174,7 @@ check-fmt:
 
 test lint integration-test: export CGO_ENABLED = 1
 test:
-	@set -e; for dir in $(GO_MODULES); do (cd "$$dir" && TEST_DATABASE_URL= ENGINE_SMOKE= go test -race ./...); done
+	@set -e; for dir in $(GO_MODULES); do (cd "$$dir" && TEST_DATABASE_URL= ENGINE_SMOKE= ENGINE_LEVELS= go test -race ./...); done
 
 integration-test: export TEST_DATABASE_URL ?=
 integration-test:
