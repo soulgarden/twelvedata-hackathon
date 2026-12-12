@@ -88,27 +88,38 @@ Work in this repository. Keep the organizer's checkout and fixtures unchanged.
 
 ## Stream processing
 
-- Route real and injected ticks through the same candle, indicator, rule and alert pipeline
-  with one candle and gap policy. When the first tick of the next interval arrives, close
-  the previous candle and update its indicators before evaluating that tick.
+- Route real and injected ticks through the same candle, indicator, rule and alert pipeline.
+  The organizer leaves how to handle empty intervals to the team. The approved project policy
+  skips empty intervals for both WebSocket and `EVAL:`. On the first real or injected tick in a
+  later interval, close the last populated candle and update its indicators before processing
+  the arriving tick. Never synthesize ticks, prices or candles. Wall-clock time alone never
+  closes candles, advances indicators or evaluates stream rules.
 - Warm up real-stream indicators with closed `/time_series` candles before evaluating the
   first tick. `EVAL:` symbols use normal rules, receive ticks exclusively from `/eval/ticks`,
   and have no WebSocket subscription or historical warm-up.
 - A WebSocket timestamp identifies the price's minute. Capture receipt time at the engine
   before queueing and use it as `triggered_at` when the tick fires. Measure L5 latency from
   that receipt time to `detected_at`.
-- A WebSocket event for an older minute corrects that closed candle's close. Keep the
-  current stream price unchanged by the correction.
+- The organizer's WebSocket clarification says an older-minute event corrects the close of
+  an existing closed minute. The project interprets "older" as strictly earlier than the
+  greatest provider minute accepted for that symbol. Compare provider minutes independently
+  of wall-clock time.
+- The approved project correction policy recomputes affected candles, including affected
+  `5min` and `1h` candles, and dependent indicators in data order before further evaluations
+  for the symbol. Recover the previous left and right operand pairs for crossings from corrected
+  history. Preserve the current stream price and the whole condition's armed state. The
+  correction itself triggers no rule evaluation, rearming or retroactive alert. Preserve
+  existing alerts and their original `values` snapshots. Timestamp regressions in `EVAL:`
+  still reject the whole batch with `400`.
 - Injected ticks drive time by their input timestamps. Set `triggered_at` to the exact
   timestamp of the input tick that fires the rule. Use real WebSocket receipt times for
   L5 latency evidence.
 
 ## Open semantics
 
-- The organizer leaves empty intervals to the team. The project proposal is to skip them
-  for both streams, with no synthetic candles or indicator advancement.
-- For historical WebSocket corrections, retroactive alerts, how far to propagate changes
-  including into `5min` and `1h` candles, and repeated corrections remain open.
+- For historical WebSocket corrections, the recalculation depth and history retention,
+  corrections for minutes with no existing candle, and ordering of repeated corrections
+  remain open.
 - The organizer allows rules that mix intraday indicators with `1day` indicators or `field`
   if their semantics are documented. Returning `400` with an actionable reason is an open
   project proposal. Evals omit the mix, but review penalizes crashes and silently incorrect results.
@@ -228,13 +239,26 @@ make eval-restart BASE_URL="$BASE_URL" EVAL_DIR="$EVAL_DIR" STATE_DIR="$STATE_DI
   its new stream rule.
   The restart check compares alert counts. Verify that pre-restart alert IDs and timestamps
   survive the restart.
-- Use controlled stream sequences to verify first-tick live warm-up, no EVAL warm-up,
-  interval closure, cold comparisons under `any`, and the agreed gap policy. Test an
-  indicator crossing with a price filter that matches only on later ticks, and a price
+- Use controlled stream sequences to verify first-tick live warm-up, no `EVAL:` warm-up,
+  and cold comparisons under `any`. For both sources, advance a test clock across interval
+  boundaries without ticks and check that candles, indicators and evaluations stay unchanged.
+  Then send a tick whose timestamp skips several intervals. Check that it closes the last
+  populated candle and updates indicators before normal processing, with no synthetic candles.
+  Cover `1min`, `5min` and `1h`.
+- Test an indicator crossing with a price filter that matches only on later ticks, and a price
   crossing a held indicator between candle closes. Use a WebSocket tick with distinct minute
-  and receipt times to check candle assignment and `triggered_at`. Verify that an older minute
-  corrects the closed candle's close while the current price stays unchanged. Test transient
-  data failures and loading for state preservation, and delayed daily evaluation for current fields.
+  and receipt times to check candle assignment and `triggered_at`.
+- Advance the test clock and accept a newer provider minute for another symbol. Verify that a
+  tick from the previous wall-clock minute follows normal processing if its own symbol has
+  yet to accept a later provider minute.
+- Correct an existing closed WebSocket minute with distinct provider and receipt times.
+  Compare affected candles and indicators to replay of the corrected data. Check that the next
+  real tick uses corrected previous crossing pairs and the armed state from before the correction.
+  Compare current price, armed state and full persisted alerts including `values` immediately
+  before and after the correction. Verify that correction processing stays within documented
+  queue and history bounds during a long stream.
+- Test transient data failures and loading for state preservation, and delayed daily evaluation
+  for current fields.
 - Under load record the workload, WebSocket receipt-to-detection distribution and maximum,
   queue depth, memory growth, credit use and alert discrepancies. Include queueing time in
   the L5 measurement.
