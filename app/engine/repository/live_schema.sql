@@ -14,7 +14,9 @@ CREATE INDEX IF NOT EXISTS engine_pending_activation_idx ON engine_rules (create
 -- remain available to legacy receipts, but no new receipt can target them.
 UPDATE engine_rules SET deleted_revision = 1
 WHERE deleted_at IS NOT NULL AND deleted_revision IS NULL;
-ALTER TABLE engine_rule_symbols ADD COLUMN IF NOT EXISTS daily_date date;
+ALTER TABLE engine_rule_symbols
+    ADD COLUMN IF NOT EXISTS daily_date date,
+    ADD COLUMN IF NOT EXISTS daily_fields jsonb;
 
 CREATE TABLE IF NOT EXISTS engine_live_revision (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),

@@ -2,11 +2,13 @@ package engine
 
 import "time"
 
-// ScheduledRule includes the last committed trading date for each daily symbol.
+// ScheduledRule includes the last committed trading date for each daily symbol
+// and its field operands, keyed first by symbol and then by operand path.
 type ScheduledRule struct {
 	Rule
-	CreatedAt  time.Time
-	DailyDates map[string]string
+	CreatedAt   time.Time
+	DailyDates  map[string]string
+	DailyFields map[string]map[string]float64
 }
 
 // LiveTick keeps the receipt instant separate from the provider's candle minute.

@@ -27,6 +27,11 @@ type DailyCheck struct {
 	ClosedAt time.Time
 	Matched  bool
 	Values   map[string]any
+	// Fields holds the complete set of resolved field operands by path.
+	// Nil means no field operands. An empty map means all were missing.
+	Fields map[string]float64
+	// PreviousDate is the cursor used to evaluate a field check, initially "".
+	PreviousDate string
 }
 
 type BacktestAlert struct {

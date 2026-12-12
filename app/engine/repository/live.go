@@ -43,7 +43,7 @@ func (s *Store) ActiveRules(ctx context.Context) ([]engine.ScheduledRule, error)
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (engine.ScheduledRule, error) {
 		var r engine.ScheduledRule
-		err := row.Scan(&r.ID, &r.Name, &r.Symbols, (*[]byte)(&r.Condition), &r.CreatedAt, &r.DailyDates)
+		err := row.Scan(&r.ID, &r.Name, &r.Symbols, (*[]byte)(&r.Condition), &r.CreatedAt, &r.DailyDates, &r.DailyFields)
 		r.CreatedAt = r.CreatedAt.UTC()
 		return r, err
 	})

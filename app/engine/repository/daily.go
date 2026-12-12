@@ -48,10 +48,16 @@ func (s *Store) SaveDaily(ctx context.Context, ruleID, symbol string, checks []e
 
 		alerts := alertBuffer{ctx: ctx, tx: tx}
 		start := cursor
+		var fields map[string]float64
 		now := time.Now().UTC()
 		for _, check := range ordered {
 			if _, err := time.Parse(time.DateOnly, check.Date); err != nil || check.ClosedAt.IsZero() {
 				return engine.ErrInvalid
+			}
+			// Even an already committed date may have different field values.
+			// Recompute the dependent suffix from the winner on the next poll.
+			if check.Fields != nil && check.PreviousDate != cursor {
+				break
 			}
 			if check.Date <= cursor || !check.ClosedAt.After(createdAt) {
 				continue
@@ -69,12 +75,12 @@ func (s *Store) SaveDaily(ctx context.Context, ruleID, symbol string, checks []e
 					return err
 				}
 			}
-			cursor, latched = check.Date, check.Matched
+			cursor, latched, fields = check.Date, check.Matched, check.Fields
 		}
 		if cursor == start {
 			return nil
 		}
-		if _, err := tx.Exec(ctx, saveDailySQL, ruleID, symbol, cursor, latched); err != nil {
+		if _, err := tx.Exec(ctx, saveDailySQL, ruleID, symbol, cursor, latched, fields); err != nil {
 			return err
 		}
 		return alerts.flush()
