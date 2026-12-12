@@ -1,16 +1,32 @@
 EVAL_DIR ?= ../../twelvedata/hackathon-backend/evals
 export EVAL_DIR BASE_URL STATE_DIR
 
+POSTGRES_PORT ?= 55432
+export POSTGRES_PORT
+
+GENERATED_API := app/engine/controller/api/api.gen.go
+generate_api = go tool oapi-codegen -config api/oapi-codegen.yaml api/openapi.yaml
+
 # Include the service as soon as its module exists.
 GO_MODULES := tools/contractcheck $(dir $(wildcard go.mod))
 
-.PHONY: help check check-mod check-contract check-fmt test lint check-all check-full eval eval-restart
+.PHONY: help check check-mod check-contract check-fmt check-generated test integration-test lint
+.PHONY: build run db-up db-down db-status generate check-all check-full eval eval-restart
 
 help:
+	@echo 'make db-up          Start local PostgreSQL and wait for readiness'
+	@echo 'make db-status      Show local PostgreSQL status'
+	@echo 'make db-down        Stop local PostgreSQL and keep its data'
+	@echo 'make run            Run the engine using HTTP_ADDR and DATABASE_URL'
+	@echo 'make build          Build bin/engine'
+	@echo 'make generate       Regenerate the Go API bindings'
+	@echo 'make integration-test Run Go tests against isolated PostgreSQL (TEST_DATABASE_URL)'
+	@echo
 	@echo 'make check          Run all local checks without a running engine'
 	@echo 'make check-mod      Verify dependencies and require tidy Go module files'
 	@echo 'make check-contract Validate OpenAPI and organizer fixtures (override EVAL_DIR)'
 	@echo 'make check-fmt      Require clean gofmt output'
+	@echo 'make check-generated Verify the generated Go API bindings'
 	@echo 'make test           Run Go tests with the race detector'
 	@echo 'make lint           Run golangci-lint with default settings'
 	@echo
@@ -22,6 +38,37 @@ help:
 	@echo 'make eval-restart   Check the same engine immediately after a manual restart'
 
 check: check-mod check-contract check-fmt test lint
+ifneq ($(wildcard go.mod),)
+check: check-generated
+endif
+
+db-up:
+	docker compose up --detach --wait --wait-timeout 60 postgres
+
+db-down:
+	docker compose down
+
+db-status:
+	docker compose ps --all postgres
+
+run: export DATABASE_URL ?= postgres://engine:engine@127.0.0.1:$(POSTGRES_PORT)/engine?sslmode=disable
+run: export HTTP_ADDR ?= 127.0.0.1:18080
+run:
+	go run . serve
+
+build:
+	mkdir -p bin
+	go build -o bin/engine .
+
+generate:
+	@set -e; mkdir -p "$(dir $(GENERATED_API))"; \
+	tmp=$$(mktemp "$(GENERATED_API).XXXXXX"); trap 'rm -f "$$tmp"' EXIT; \
+	$(generate_api) > "$$tmp"; chmod 644 "$$tmp"; mv "$$tmp" "$(GENERATED_API)"
+
+check-generated:
+	@set -e; tmp=$$(mktemp); trap 'rm -f "$$tmp"' EXIT; \
+	$(generate_api) > "$$tmp"; diff -u "$(GENERATED_API)" "$$tmp" || \
+	{ echo 'Go API bindings are out of date. Run make generate.' >&2; exit 1; }
 
 check-mod:
 	@set -e; for dir in $(GO_MODULES); do (cd "$$dir" && go mod verify && go mod tidy -diff); done
@@ -34,9 +81,14 @@ check-fmt:
 	@files=$$(gofmt -l .) || exit 1; \
 	if [ -n "$$files" ]; then printf '%s\n' "$$files"; exit 1; fi
 
-test lint: export CGO_ENABLED = 1
+test lint integration-test: export CGO_ENABLED = 1
 test:
 	@set -e; for dir in $(GO_MODULES); do (cd "$$dir" && go test -race ./...); done
+
+integration-test: export TEST_DATABASE_URL ?=
+integration-test:
+	@test -n "$$TEST_DATABASE_URL" || { echo 'Set TEST_DATABASE_URL to an isolated PostgreSQL database or schema.' >&2; exit 1; }
+	go test -race -count=1 ./...
 
 lint:
 	@set -e; for dir in $(GO_MODULES); do (cd "$$dir" && golangci-lint run ./...); done
