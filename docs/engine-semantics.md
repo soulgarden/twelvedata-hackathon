@@ -7,7 +7,8 @@ per trading day. Both use the same test for a firing.
 This specification defines intended behavior. **Contract** refers to the
 [organizer brief][brief] at `2e38231`. **Q3–Q6** refer to separate direct
 answers from the organizer on 12 December 2026. **Decision** records a
-project choice. **Open** items require agreement. See the [test matrix](engine-test-matrix.md)
+project choice, which may await implementation. **Open** items require
+agreement. See the [test matrix](engine-test-matrix.md)
 for reproducible examples. The revised [activation rule](#ownership-and-activation)
 allows crossings on the first eligible tick.
 Operation names identify the corresponding HTTP requests in [OpenAPI](../api/openapi.yaml).
@@ -52,17 +53,49 @@ reject the entire request and identify the offending symbol.
 ### HTTP validation and reads
 
 **Decision.** Accept an empty string as a rule name. Return `400` for empty
-groups, blank symbols, duplicates in a rule's symbol list, an empty `EVAL:`
-suffix, duplicate JSON keys at any depth, invalid or unrepresentable numbers
-and unexpected fields. Require finite numbers representable as doubles.
-Allow extension parameters on indicators. Reject unsupported stream indicators
-and invalid known parameters with `400` and the path. Reject oversized bodies
-with `413` and missing or unsupported content types with `415`.
+groups, duplicate JSON keys at any depth, unexpected fields and invalid or
+unrepresentable numbers. Require finite doubles. Missing or unsupported
+content types return `415`.
+
+Return `400` for blank symbols, leading or trailing whitespace on symbols,
+duplicates in a rule's symbol list and case variants of the `EVAL:` prefix
+such as `eval:A`. Require a nonblank, case-sensitive suffix. `EVAL:A` and
+`EVAL:a` are distinct. Preserve real instrument spelling and case.
 
 Omitted `days` means 30 closed trading days. Omitted `since` means all retained
 alerts. Require a positive integer for `days` and an RFC 3339 instant for
-`since`. Empty, repeated or invalid values return `400`. Accept offsets on
-`since` and tick timestamps and normalize to UTC before ordering or filtering.
+`since`. Return `400` for empty, repeated or invalid values and any query
+parameter unknown to that operation. Accept offsets on `since` and tick
+timestamps. Normalize to UTC and preserve exact instants for ordering,
+filtering and event times, even beyond nine fractional digits. Record
+`detected_at` to microsecond precision. A detection at `.123456Z` qualifies
+for `since` at `.1234560000Z` in the same second but misses `.1234560001Z`.
+
+For polling, subtract 30 seconds from the greatest server `detected_at`
+seen so far, use that instant as `since` and deduplicate by `alert_id`.
+Periodically reconcile against retained history. Clock shifts or commits
+delayed by more than 30 seconds can put alerts outside the overlap.
+
+**Contract.** The brief allows conditions nested to any depth.
+
+**Current OpenAPI.** At `c2ac058`, both POST operations return `413` for
+bodies over 4 MiB. Rule creation returns `400` beyond 9,998 nested JSON
+objects and arrays counting the outer object.
+
+**Provisional targets (VAL-11).** Test 1 MiB for rule creation and 16 MiB
+for tick batches, with `413` for larger bodies. Test a logical condition
+depth of 128 and 10,000 nodes (groups and comparisons), with `400` above
+either structural limit. These project limits still need validation.
+
+**Diagnostic.** A body limit alone leaves output size and total work across
+rules and symbols unchecked. In compact JSON, a rule with an empty name,
+`EVAL:A` and 126 nested `all` groups around an `any` of 9,800 copies of
+`price > 0` takes under 0.5 MiB. At price 1 the full paths and numbers in
+`values` alone take over 17 MiB.
+
+**Open.** Set budgets for output size, symbol count, operations and
+concurrency. Exact limits and any truncation policy remain open.
+Never silently truncate `values` or apply only part of a batch.
 
 ### Ownership and activation
 
@@ -153,8 +186,20 @@ to daily and intraday indicators on either side of a comparison. Omitting
 
 An unknown key requires `400` with a reason.
 
-**Decision.** Validate at `createRule`. Include the path, invalid key and
-valid choices in the reason, for example
+**Decision.** Validate at `createRule` without a REST call. Use a versioned
+local [catalog](indicator-research.md#catalog-and-output-selection) of 102
+daily methods. Stream rules use the six price-based methods below.
+Allow only the method's calculation parameters. Check scalar types and
+enumerations. Enforce verified bounds and combinations. Return `400`
+with the offending path for unknown or unsupported methods, unknown or
+invalid parameters and overrides of engine controls such as `symbol`,
+`apikey`, `order`, `outputsize` and `dp`. Forward only supplied calculation
+parameters from the rule to daily endpoints.
+
+Resolve exact keys and their order from reviewed definitions and verified
+exceptions for the chosen parameters. Accept an explicit sole key, e.g.
+`maxidx` for `maxindex`. Consume `output` locally. For an invalid selection
+include the path, invalid key and valid choices in the reason, for example
 `{"error":"condition.right.indicator.output 'signal' is invalid for macd. Use macd, macd_signal or macd_hist."}`
 
 Share calculations for identical inputs. Keep each selected line distinct
@@ -180,15 +225,42 @@ indicators are ready from the first tick. `EVAL:` symbols have no API data.
 Until enough candles have closed, every comparison using the unready
 indicator is false and cannot trigger an alert.
 
+**Decision (IND-13).** Count closed candles from one, including history
+before a daily window. A comparison with a known cold input is false.
+Use these first eligible bars when starting from scratch.
+
+| Indicator | First eligible closed bar |
+| --- | --- |
+| SMA(N), EMA(N), BBANDS(N, SMA) | N |
+| ROC(N), RSI(N) | N + 1 |
+| MACD(F, S, H) line and signal | S + H − 2 |
+| MACD(F, S, H) histogram | S + H − 1 |
+
+The MACD rows apply only to the tested fast, slow and signal periods
+`12/26/9`, `3/7/3`, `3/7/2`, `3/7/5` and `5/12/4`. For real symbols,
+load enough prior history to warm recursive calculations. The first
+eligible bar alone cannot determine a sufficient `outputsize`.
+
+**Diagnostic.** The [historical probes](indicator-research.md#candidate-calculations)
+measured first nonzero outputs. The API supplied no readiness flag. A
+short response can reflect earlier history. Never infer readiness from
+zero alone.
+
 **Decision.** Conditions have only two results, true and false. Cached data
 must match the symbol, parameters and applicable time and freshness rules.
 Classify each required input before evaluating the rule.
 
 | Evidence | Effect |
 | --- | --- |
-| Known history is too short for an indicator, e.g. from the start of an `EVAL:` feed or after a successful history load | The comparison is false during initial warm-up. Never substitute zero. `any(true, cold)` can fire immediately. `all(true, cold)` is false. The first ready pair can satisfy a threshold and seed a future crossing. |
+| Proven insufficient history, a mathematically undefined indicator or a final result outside the finite double range | Only the affected comparison is false. A genuine zero is valid. The first ready pair can satisfy a threshold and seed a future crossing. |
 | A valid response establishes a missing path, including an out-of-range index, or the provider unambiguously confirms no data for this symbol, even outside HTTP 200 | Only comparisons using the missing field are false. Combine normally and update the root. Treat null and nonnumeric field values the same way. Parse numeric strings as numbers. |
 | Real-symbol warm-up is pending or failed, or a required input is unavailable | Skip evaluation of the affected rule and symbol, even if another branch is true. Preserve its armed state, previous pairs and last evaluated position. Valid shared inputs and unaffected rules continue. |
+
+When evaluating the rule, a cold, missing, undefined or unrepresentable
+operand invalidates the comparison's previous pair. If another branch
+fires the rule, keep that operand's path with `null` in `values` and
+preserve every valid operand. An armed `any(true, cold)` fires.
+`all(true, cold)` is false.
 
 In [F03][cases], missing `earnings.earnings.0.surprise_prc` for SPY makes
 the comparison `surprise_prc > 0` false throughout. An armed `any` with
@@ -224,13 +296,15 @@ Compute `sma`, `ema`, `rsi`, `macd`, `bbands` and `roc` incrementally on closed
 candles. Use `roc` for percentage change. L4 requires agreement within 0.5%
 on identical candles.
 
-**Decision.** Follow the provider's treatment of edge cases, including a zero
-ROC base and flat RSI. Preserve genuine zero outputs. Never invent a number
-for an undefined output or emit a nonfinite value.
+**Decision.** Confirmed provider behavior takes precedence for edge cases
+such as a zero ROC base or flat RSI. Intermediate overflow cannot invalidate
+a representable result. For example, the mean of two closes of `1e308` is
+`1e308`. Never emit a nonfinite value. Use no epsilon in rule comparisons.
 
-The [provider measurements](indicator-research.md) distinguish observed
-outputs from inferred initialization and readiness. Short API windows
-can include prior history. The probes in IND-18 and IND-19 are diagnostics.
+**Diagnostic (IND-09).** For nonzero API references, including tiny values,
+check `abs(actual − reference) / abs(reference) ≤ 0.005`. For zero, report
+absolute error separately against the provider's precision. See the
+[precision probes](indicator-research.md#precision-near-zero), IND-18 and IND-19.
 
 ### Which time to use
 
@@ -370,11 +444,13 @@ The current HTTP contract has no idempotency key. A repeated creation
 creates another rule. Validate each injection as a new batch, even after
 a lost response.
 
-**Optional, final stage only if time permits.** Add
-`Idempotency-Key` to injection. Store the key, request identity and result
-atomically with the batch. For the same key and payload return the original
-response without applying the batch again. Return `409` on different payloads
-under the same key.
+**Optional decision (REC-15).** Only at the final stage if time permits,
+support `Idempotency-Key` for injection. Scope the key to the HTTP method
+and concrete path. Commit the key, request identity and original response
+atomically with the batch and retain them for 24 hours. Within that window
+an identical retry returns the original response without reprocessing.
+A concurrent duplicate waits for the first request. Reuse with a different
+payload returns `409` without changes.
 
 ## Daily data and replay
 
@@ -393,10 +469,18 @@ context. This introduces look-ahead bias. A report available today can affect
 a simulated signal before its publication. Results may change on a later run.
 
 **Decision.** Use case-sensitive field paths with nonempty dotted segments.
-Use unsigned zero-based decimal indexes without leading zeros. Invalid
-syntax returns `400`. A valid path that is absent in a successful response
-makes the comparison false. Accept numeric strings. Values with units or
-a percent sign are nonnumeric.
+Dots always separate segments and have no escape. A digits-only segment
+can only index an array. Object keys made only of digits or containing
+dots are inaccessible. Require unsigned zero-based decimal indexes
+without leading zeros. Invalid syntax returns `400`.
+
+Accept finite numbers within double range. Trim surrounding whitespace from
+string values and require JSON decimal number syntax, including optional
+exponents. Thus `" 12 "` and `"1e2"` resolve to 12 and 100. In a valid
+response, an absent or nonnumeric value, including `"12 USD"`, `"12%"`,
+`"NaN"`, `"0x10"` or an out-of-range `"1e400"`, makes only the affected
+comparison false. Keep `null` at that operand path and resolve other
+fields independently.
 
 Use the instrument's session close and provider confirmation when available.
 Live daily `triggered_at` is the actual session close in UTC. Replay keeps
@@ -549,15 +633,12 @@ These details still require agreement.
 - **Timing.** Set the future-minute guard, session data sources, polling
   schedule, REST finality evidence, daily row conflicts, live crossing
   pairs after a daily revision and the budget reset clock.
-- **Indicators.** Verify lookback, initialization and first valid values for
-  all six stream indicators. Confirm parameter validation, provider metadata
-  for arbitrary output keys and order, explicit single-line selectors and
-  comparison tolerance at a zero reference. Resolve overflow and undefined
-  outputs in compound conditions.
-- **API.** Set request limits, symbol normalization and snapshot representation
-  for missing operands. Clarify unknown queries, precision beyond nanoseconds,
-  late commits, indicator extensions and exceptional field keys and numbers.
-  If keyed retries are added, define key scope, payload equivalence and expiry.
+- **Indicators.** Verify remaining lookbacks, initialization and parameter
+  ranges. MACD with H = 1 or F ≥ S remains open. Define how catalog changes
+  affect existing rules and how to handle permanent provider errors.
+- **API.** Resolve provider aliases for real symbols and validate the
+  [provisional limits](#http-validation-and-reads). If keyed retries are
+  added, decide payload equivalence and error handling.
 - **News.** Specify URL normalization, identity conflicts, suspect publication
   times, marker lifetime and the exact fields to expose as item metadata.
 
