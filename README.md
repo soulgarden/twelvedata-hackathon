@@ -1,13 +1,22 @@
 # Twelve Data alert engine
 
-Create per-user rules, backtest daily closes and read alerts through the
-[HTTP API](api/openapi.yaml). Rules combine comparisons and crossings with
-nested `all` and `any`. One Go process uses one PostgreSQL database.
+Start here → [Rule behavior](docs/engine-semantics.md) → [Architecture](docs/architecture.md) → [Verification](docs/verification.md) → [Deployment](docs/deployment.md)
+
+Use the [HTTP API](api/openapi.yaml) to create rules for each user, backtest
+daily closes and read alerts. Combine comparisons and crossings with nested
+`all` and `any`. The engine evaluates price rules on WebSocket or injected
+ticks and daily indicators on completed sessions. Price-only rules also
+support daily backtests.
+
+Rule creation can accept conditions that the engine cannot yet evaluate.
+Intraday indicators, fundamentals (including earnings) and news delivery
+are unavailable. An injected batch that needs an intraday indicator returns
+`503`. See [Verification status](#verification-status) for evidence by level.
 
 ## Run locally
 
-Use Go 1.26+, GNU Make and Docker Compose v2. From the repository root, start
-without provider access by leaving `TWELVEDATA_API_KEY` **unset**.
+Use Go 1.26+, GNU Make and Docker Compose v2. From the repository root,
+start without provider access.
 
 ```sh
 unset TWELVEDATA_API_KEY
@@ -15,24 +24,19 @@ make db-up
 make run
 ```
 
-PostgreSQL 17 listens on `127.0.0.1:55432`. The engine initializes its schema
-and serves `http://127.0.0.1:18080` without authentication. Offline, you can
-manage rules, inject `EVAL:` prices and read alerts. The engine can still
-drain previously committed WebSocket inputs. Daily backtests need REST data.
+PostgreSQL 17 listens on `127.0.0.1:55432`. One Go process initializes its
+schema and serves `http://127.0.0.1:18080` without authentication. You can
+manage rules, inject `EVAL:` prices and read alerts. The engine can also
+drain previously committed WebSocket inputs.
 
-To enable daily REST requests and WebSocket subscriptions, have your secret
-manager supply `TWELVEDATA_API_KEY` in the engine environment and restart
-with `make run`. An explicitly empty or blank value fails startup. Keep the
-key and any secret file path out of command lines, logs and the repository.
-Make rejects command-line assignments for both credential variables.
-It builds a temporary executable and passes the key only to the engine.
+Daily backtests need REST data. To enable REST and WebSocket feeds, stop
+the engine, have your secret manager supply `TWELVEDATA_API_KEY` in the
+environment and restart with `make run`. A blank key fails startup. Keep
+credentials and secret file paths off the command line and out of logs and Git.
 
-Override `POSTGRES_PORT` for both commands or set `DATABASE_URL` and
-`HTTP_ADDR` for the engine. Stop with Ctrl+C and `make db-down` to retain
-the database volume. `make build` produces `bin/engine`. Running
-`bin/engine serve` requires `DATABASE_URL`. Make generates Go bindings as
-needed. Run `make generate` before direct Go commands on a fresh clone.
-See [Run locally with Docker](docs/deployment.md).
+Stop the engine with Ctrl+C. `make db-down` stops PostgreSQL and keeps its
+volume. See [local settings and build options](docs/verification.md#prerequisites)
+for port overrides and the standalone binary.
 
 ## Trigger a crossing
 
@@ -61,57 +65,29 @@ Each injection returns `{"accepted":1}`. Creation returns a `rule_id` and
 emits nothing. The last response contains one alert triggered at
 `2026-12-12T15:00:00.480Z`. The saved price of 99 supplies the preceding value.
 
-## Evaluation and recovery
+## How the engine works
 
-- **Price streams.** Users share a WebSocket subscription per real symbol.
-  `EVAL:` symbols receive injected ticks only. An indexed
-  [lookup](app/engine/repository/queries/load_rules.sql) loads rules for the
-  batch's symbols. Each tick checks only its symbol's rules. WebSocket inputs
-  carry the rule revision active at receipt.
-- **Daily data.** Rules with daily indicators run on completed sessions.
-  Backtests replay closed candles in date order with independent state, also
-  for price-only rules. Missing required data returns `503` for the whole
-  backtest. Backtests reject `EVAL:`, intraday indicators and news with `400`.
-- **Duplicate prevention.** Each rule and symbol fires once when the whole
-  condition becomes true and rearms only on false. PostgreSQL commits alerts,
-  state and processing progress together. Restart resumes pending inputs from
-  the committed WebSocket inbox. Frames lost before commit may be unrecoverable.
-  After a gap, the first price seeds crossing history without rearming on the gap.
-- **Injected batches.** Success follows commit. Equal timestamps are distinct
-  events in input order. A timestamp regression rejects the entire batch with
-  `400`. Retrying after a lost response can repeat input. An injected batch
-  requiring intraday indicators returns `503`.
-- **Alert reads.** Deletion retains alerts. The `since` filter includes its
-  lower bound on `detected_at`. Overlap polls and deduplicate by `alert_id`
-  because transactions can commit out of detection order.
-- **REST credits.** Each outgoing request, including retries, reserves one
-  credit from a shared PostgreSQL budget of 610 per UTC minute. Identical
-  concurrent requests share a fetch. Successful responses are cached for up
-  to a minute. Exhaustion or a provider `429` blocks new reservations until
-  the next minute. Failed daily work keeps its place for the next poll.
-
-See [evaluation semantics](docs/engine-semantics.md) for details.
+- **Which rules see a tick?** An [indexed query](app/engine/repository/queries/load_rules.sql)
+  loads rules for the symbols in the batch. Each tick checks only its symbol's
+  rules. Users share one WebSocket subscription per real symbol. Each frame
+  keeps the rule revision active at receipt.
+- **What prevents duplicate alerts?** For each rule and symbol, the whole
+  condition fires once when it becomes true and rearms only after false.
+  PostgreSQL commits alerts, state and progress together. Recovery resumes
+  pending inputs from the committed inbox. Frames lost before commit may be
+  unrecoverable. Retrying an injection after a lost response can repeat input.
+- **How are credits spent?** Each outgoing REST call, including a retry,
+  reserves one of 610 credits per UTC minute in PostgreSQL. Concurrent
+  identical requests share a fetch. The engine caches successful responses
+  for up to a minute. Exhaustion or a provider `429` blocks new reservations
+  until the next minute.
 
 ## Verify
 
-Checks use a C compiler for the race detector, `golangci-lint`, Python 3.8+,
-Helm, Mike Farah's `yq` v4 and the organizer's [public checks](https://github.com/twelvedata/hackathon-backend/tree/2e3823144cdefe625be24935c35fd06313dd95b6/evals).
-Override `EVAL_DIR` if they are outside `../../twelvedata/hackathon-backend/evals`.
-For all targets below except `make check`, first run `make db-up` or supply
-a local `TEST_DATABASE_URL` on `127.0.0.1`. Tests start their own engines.
-
-| Command | Coverage |
-| --- | --- |
-| `make check` | Modules, OpenAPI, fixtures, generated code, formatting, race tests, lint and Helm. No running database or provider required. |
-| `make check-local` | Builds the engine, runs `check`, then PostgreSQL integration tests and an injected-tick restart smoke test in temporary schemas. |
-| `make check-levels` | Runs `check-local`, then the original organizer runner against loopback REST and WebSocket fakes, including a `SIGKILL` restart. |
-| `make check-live-levels` | Starts a local engine with real Twelve Data feeds. Runs validation, CRUD, daily, stream and restart checks. Spends provider credits. |
-
-The live harness accepts either `TWELVEDATA_API_KEY` or `TWELVEDATA_API_KEY_FILE`
-in the environment. The latter must point to a private file outside the
-repository. Only the harness reads the file and passes the key to its engine.
-Build tools, offline tests and Python checks receive neither variable. Use `LIVE_ONLY=daily` to
-skip stream and restart, or `LIVE_ONLY=stream` for stream and restart only.
+Run `make check` for offline checks. With local PostgreSQL running,
+`make check-local` also tests the crossing above across restarts.
+[Verification](docs/verification.md) explains how to test with simulated
+or real feeds and how to check a public deployment.
 
 ## Verification status
 
@@ -134,3 +110,8 @@ latency. Neither run tested load or public HTTPS.
 | L7 Daily load | Credit controls implemented. Throughput and freshness at scale unverified. |
 | L8 Earnings and news | No earnings or news delivery. |
 | L9 UI | HTTP API only. |
+
+## Next
+
+Continue to [Rule behavior](docs/engine-semantics.md) to see when the same
+rule can fire again.

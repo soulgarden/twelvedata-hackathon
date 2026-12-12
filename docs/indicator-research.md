@@ -1,5 +1,14 @@
 # Twelve Data indicator research
 
+[Guide](../README.md) · [Rule behavior](engine-semantics.md#selecting-an-indicator-line) · [Architecture](architecture.md#l4-and-l5-targets)
+
+Use the [catalog comparison](#catalog-and-output-selection) to trace how the
+engine chooses an output line. The [historical comparison](#reproducing-the-historical-comparison)
+tests candidate formulas against provider data. See the [indicator cases](engine-test-matrix.md#indicators)
+for test inputs and the [acceptance checklist](verification.md#acceptance-checklist)
+for the evidence needed to claim support. The [verification status](../README.md#verification-status)
+covers runs of the engine itself.
+
 **12 December 2026 UTC · L1 and L4.** The daily catalog can cover 102 documented
 indicators. Historical REST probes support the formulas below, with one near-zero
 MACD histogram error above the [0.5% target][brief] in the baseline run.
@@ -136,6 +145,8 @@ close to binary32, calculating in binary64 and rounding only the final output to
 eight decimal places brought all 46,736 within tolerance. Of those, 44,904 matched
 exactly, including all 13,917 MACD outputs. This precision diagnostic cannot
 establish provider internals or justify rounding live rule comparisons.
+
+[Back to Verification](verification.md) · [Back to the guide](../README.md)
 
 [brief]: https://github.com/twelvedata/hackathon-backend/blob/2e3823144cdefe625be24935c35fd06313dd95b6/README.md
 [spec]: https://api.twelvedata.com/doc/swagger/openapi.json

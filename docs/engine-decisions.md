@@ -1,146 +1,154 @@
 # Alert engine decision log
 
-**12 Dec 2026** · [Semantics](engine-semantics.md) · [OpenAPI](../api/openapi.yaml) · [Matrix](engine-test-matrix.md) · [Architecture](architecture.md) · [Indicator research](indicator-research.md)
+[Guide](../README.md) · [Rule behavior](engine-semantics.md) · [Open questions and checks](#open-questions-and-checks)
 
-These decisions describe intended behavior. The [organizer answers](engine-test-matrix.md#direct-organizer-answers)
-explain Q3–Q6. The project chose the policies below within that contract.
-A matrix row alone never proves a test ran. Check [run evidence](engine-test-matrix.md#acceptance-evidence)
-for the exact build and inputs.
-When changing a decision, keep the counterexample that prompted the change
-and update the affected expectations and tests.
+**12 December 2026.** This log records why the project chose its policies
+within the [brief][brief] and [organizer answers](engine-test-matrix.md#direct-organizer-answers).
+[Rule behavior](engine-semantics.md) defines the effects on state. The
+[matrix](engine-test-matrix.md) gives reproducible cases. Implementation
+and run evidence belong in [verification status](../README.md#verification-status).
 
 ## Revised decisions
 
-**BAR-07 · [Only WebSocket advances the boundary](engine-semantics.md#websocket-history-and-ticks).**
-Letting REST finalization classify a WebSocket (WS) frame let a fast response
-suppress a real price alert. Start armed with `price > 100` and no prior WS minute.
+**BAR-07 · [Classifying an older minute](engine-semantics.md#websocket-history-and-ticks).**
+Originally, REST finalization could turn an ordinary WebSocket price into a
+correction. With no previous WebSocket minute, a price of 101 could fire
+`price > 100` if it beat the REST response and disappear if REST won the
+race. Taking the boundary solely from that symbol's accepted WebSocket
+minutes removed the dependency on request latency. The two arrival orders
+are covered by [BAR-07, BAR-10 and BAR-11](engine-test-matrix.md#websocket-and-candles).
 
-| Receipt order | Expected result |
-| --- | --- |
-| REST finalizes 12:34 → WS 12:34=101 → WS 12:35=99 | Fire once at 101, rearm at 99 |
-| WS 12:34=101 → REST finalizes 12:34 → WS 12:35=99 | Fire once at 101, rearm at 99 |
-
-Classify each eligible frame in receipt order against the greatest previously
-accepted WS minute **for that symbol**. Only a strictly earlier minute is a
-correction. First and equal minutes are ordinary. REST, wall time and other
-symbols cannot move this boundary. Restore it at the committed position
-before draining pending frames. See [WS-06, BAR-07, BAR-10 and BAR-11](engine-test-matrix.md#websocket-and-candles).
-
-**OWN-03 · [A crossing can fire on the first eligible tick](engine-semantics.md#ownership-and-activation).**
-Always starting with an empty pair missed `99 → create price crosses_above 100 → 101`.
-Fire at 101 when continuity is proven. Reconstruct both operands at the
-preceding ordinary tick from market history, even without earlier watchers.
-Creation starts armed, emits nothing and inherits no other rule's state.
-Without that pair, 101 only seeds the crossing. A REST close alone cannot
-prove tick adjacency. See [OWN-03 and OWN-09](engine-test-matrix.md#ownership-and-activation)
+**OWN-03 · [The first eligible tick](engine-semantics.md#ownership-and-activation).**
+Always starting with an empty pair missed the [guide's crossing](../README.md#trigger-a-crossing)
+from 99 before creation to 101 after it. Separating the symbol's history
+from the new rule's armed state allows that firing without inheriting
+another rule's decisions. A daily close cannot establish which tick came
+immediately before 101. See [OWN-03 and OWN-09](engine-test-matrix.md#ownership-and-activation)
 and [INJ-10, INJ-15 and INJ-16](engine-test-matrix.md#injected-ticks-and-transactions).
 
 ## Approved policies
 
 ### Observations and rule lifetime
 
-| Cases | Decision and reason |
-| --- | --- |
-| [CTX-01–05](engine-test-matrix.md#clock-selection) | [Select one clock](engine-semantics.md#which-observations-count) from both sides of every branch. Prices alone and intraday indicators use ticks. A daily indicator or field selects closed days. Daily replay of prices can miss an entire intraday rally. Return `400` for intraday replay, mixed daily and intraday inputs (name both paths), or constant-only trees. Constants inside timed trees are valid. |
-| [OP-01–11](engine-test-matrix.md#ordinary-conditions) | [Fire on the root transition](engine-semantics.md#one-evaluator-for-ordinary-rules) once per rule and symbol. Only false rearms. Switching winners under `any` can leave the root true. Advance both operands even on skipped branches. `(100,100) → (99,98)` crosses above despite a falling left side. Equality can start a crossing, never finish one. |
-| [OWN-01–09](engine-test-matrix.md#ownership-and-activation) | Public user paths scope every operation without proving identity. Isolate state by owner, rule and symbol. Publish [membership changes](architecture.md#process-and-ownership) at commit and retain the version at WS receipt through recovery. Earlier work can fire after deletion. Keep prior alerts and finish a started replay on its snapshot. New delete or replay requests for foreign, unknown or deleted IDs get `404`. |
-| [INJ-01–16](engine-test-matrix.md#injected-ticks-and-transactions) | [Injection](engine-semantics.md#injected-batches) shares stream processing. `EVAL:` uses only injected history, including ticks without watchers. No WS, REST warm-up, daily rules, news or replay. Reject an incompatible symbol list in full. Accept empty batches, finite zero or negative prices and future times. For `price > 100` at equal times `101,99,102` can fire twice in array order. |
-| [INJ-04–05, INJ-11–14](engine-test-matrix.md#injected-ticks-and-transactions) | Serialize validation and processing per symbol. A batch falls wholly before or after a racing creation or deletion. Check each timestamp against committed and earlier batch ticks. A final regression gives `400` with index and symbol, rolling back memory and storage across all symbols. Return `200` only after full commit and immediate alert visibility. Reconcile uncertain commits before continuing. |
+- [One clock per rule](engine-semantics.md#which-observations-count) avoids
+  combining intraday facts with daily rows that cannot reconstruct them.
+  A separate replay lets a trader ask what a price rule would have done
+  at the close without changing live sampling.
+- [Root rearming](engine-semantics.md#one-evaluator-for-ordinary-rules)
+  prevents a duplicate when the winning branch changes. Tracking every
+  pair prevents a skipped branch from reviving a stale crossing.
+- [Membership at receipt](engine-semantics.md#ownership-and-activation)
+  keeps queue delay and recovery from changing who gets an alert. An
+  [atomic injection](engine-semantics.md#injected-batches) likewise gives
+  a concurrent rule change one unambiguous place in the sequence.
 
 ### HTTP and data inputs
 
-| Cases | Decision and reason |
-| --- | --- |
-| [HTTP-12](engine-test-matrix.md#http-contract) | [Reject unknown, empty, repeated or invalid query parameters](engine-semantics.md#http-validation-and-reads) with `400`. Omit `since` for all alerts or `days` for 30 days. Accept offsets and emit UTC RFC 3339 with `Z`. Use zero, three or six fractional digits when exact. Keep exact event and filter instants even beyond nine decimals. A microsecond detection at `.123456Z` meets `since=.1234560000Z` but misses `.1234560001Z`. |
-| [HTTP-13](engine-test-matrix.md#http-contract) | [Order detections](engine-semantics.md#alert-identity-and-recovery) oldest first, breaking ties by durable write order. Poll inclusively from the user's greatest server `detected_at` minus 30 s. Deduplicate by `alert_id` and periodically read all retained alerts. A commit 31 s behind the newest detection can escape the overlap. |
-| [VAL-11, VAL-13](engine-test-matrix.md#validation) | Reject blank, padded or duplicate symbols and incorrect casing of `EVAL:`. Keep nonblank suffixes case-sensitive and preserve real symbol spelling. Reject duplicate decoded JSON names even under escapes. Silent normalization can merge distinct streams or change a rule. |
-| [VAL-08, VAL-14](engine-test-matrix.md#validation) | Validate locally at creation against the versioned [catalog](indicator-research.md#catalog-and-output-selection) of 102 daily methods and six price-based stream methods. Check types, enums, verified ranges and combinations before rounding. Reject unsupported names, parameters and request controls with `400` and a path. Forward only supplied daily calculation parameters so callers cannot change the data window. |
-| [IND-08, IND-12, IND-14](engine-test-matrix.md#indicators) | Resolve [output](engine-semantics.md#selecting-an-indicator-line) locally by exact name, even `maxidx` for `maxindex`. Default to the first applicable declared line, e.g. `macd` or `upper_band`. VWAP lines depend on parameters. JSON order can select the wrong band. Share calculations but retain separate line histories. Reject unknown outputs with the path and valid choices. |
-| [IND-13](engine-test-matrix.md#indicators) | Count closed bars including earlier history. SMA, EMA and SMA-based bands qualify at N, RSI and ROC at N+1. Only for the [measured MACD settings](indicator-research.md#candidate-calculations), use slow + signal − 2 for line and signal, one later for histogram. A short response can include prior smoothing. A padded zero cannot establish readiness. |
-| [IND-09, IND-20](engine-test-matrix.md#indicators) | Preserve true zero. A [confirmed missing, cold, undefined or unrepresentable result](engine-semantics.md#cold-indicators-missing-fields-and-outages) makes its comparison false and clears that pair. An armed `any(true,cold)` fires with `null` at the cold path and every valid operand intact. Intermediate overflow cannot invalidate the mean of two `1e308` closes. |
-| [GAP-01–12](engine-test-matrix.md#readiness-and-failed-observations) | A timeout or ambiguous error proves no absence. Pending or failed required input blocks the whole affected check even under `any`. Preserve position, root and pairs, retry in order and continue independent work. Incomplete required data fails the entire replay with `503`. Otherwise an outage could rearm a rule or hide a firing. |
-| [FLD-11, FLD-05–10](engine-test-matrix.md#fundamentals-and-earnings) | Read [fields and earnings](engine-semantics.md#daily-data-and-replay) by case-sensitive dotted path with canonical zero-based array indexes. Accept finite numbers and trimmed JSON decimal strings including exponents. Units and null mean missing. Use a snapshot at most 24 h from successful fetch even during catch-up. Freeze one per symbol for replay including prior context. A later report can change an earlier simulated signal. |
+- [HTTP-12 and HTTP-13](engine-test-matrix.md#http-contract). Strict queries
+  avoid silently broadening a read. Rounding can hide a regression or include
+  an earlier detection. A late commit can escape even an overlapping poll,
+  which is why [reads](engine-semantics.md#alert-identity-and-recovery)
+  also need periodic reconciliation by ID.
+- [VAL-08, VAL-11, VAL-13 and VAL-14](engine-test-matrix.md#validation).
+  Silent name normalization could merge streams or overwrite a condition.
+  A local catalog catches mistakes without spending credits and keeps
+  callers from changing the engine's data window.
+- [IND-09, IND-13, IND-14 and IND-20](engine-test-matrix.md#indicators).
+  JSON order can select the wrong band. A padded zero can look like a real
+  signal. These risks motivated [declared line order](engine-semantics.md#selecting-an-indicator-line)
+  and readiness based on closed history. Intermediate overflow alone says
+  nothing about whether the final value fits.
+- [FLD-11](engine-test-matrix.md#fundamentals-and-earnings) and
+  [GAP-01–07](engine-test-matrix.md#readiness-and-failed-observations).
+  Treating a failed fetch as a [missing value](engine-semantics.md#cold-indicators-missing-fields-and-outages)
+  could rearm a rule during an outage. A fixed current field snapshot makes
+  one replay consistent at the cost of possible look-ahead bias.
 
 ### Stream order and recovery
 
-| Cases | Decision and reason |
-| --- | --- |
-| [WS-07, WS-09, WS-11](engine-test-matrix.md#websocket-and-candles) | [WS minute assigns the candle](engine-semantics.md#which-time-to-use). Receipt before queueing sets `triggered_at`. Injection uses the exact input time for both. Skip malformed WS frames. Quarantine a frame if its minute starts more than 60 s ahead of receipt. Exactly 60 s passes. Warn and count each rejection without advancing state. One future frame could otherwise turn good ticks into corrections. |
-| [BAR-09](engine-test-matrix.md#warm-up-overlap) | Subscribe and buffer before requesting `/time_series` for real symbols. Replay in receipt order. Use only finalized complete candles strictly before each tick's interval per timeframe. Retain excluded rows for later positions. Rebuild from before any overlap if necessary. Count each close once. A late REST response must neither leak future prices nor undo a newer correction. |
-| [BAR-01–08](engine-test-matrix.md#websocket-and-candles), [IND-15–16](engine-test-matrix.md#indicators) | For `1min`, `5min` and `1h` with continuity, [skip empty intervals](engine-semantics.md#candle-changes-and-crossings) on both feeds. The next ordinary tick closes the last populated bars and updates indicators before one rule check. Timers create no observations. An indicator crossing expires after that tick, even if a filter passes later. Price can cross a held line between closes. |
-| [COR-06](engine-test-matrix.md#correction-history-and-recovery) | [Repair](engine-semantics.md#websocket-corrections) from original events, then confirmed provider OHLC if events are incomplete. For an existing candle only, last resort is to preserve open, replace close, widen extrema as needed and propagate uncertainty. A close alone cannot establish a missing bar. Try REST repair. |
-| [COR-03–16, COR-17, COR-18](engine-test-matrix.md#websocket-candle-corrections) | Highest comparable revision wins. Use receipt order when all are unversioned. Ignore only proven duplicates. Hold verified history on equal-version conflicts pending REST confirmation. Rebuild affected bars including `5min` and `1h`, checkpoints, indicators and both prior operands at their original position before dependent checks. A stale pair can invent a crossing. Preserve current price, position, root and alerts including `values`. No evaluation on correction. |
-| [GAP-08](engine-test-matrix.md#readiness-and-failed-observations), [REC-10–13](engine-test-matrix.md#restart-and-redelivery) | [A gap](engine-semantics.md#crossing-a-gap) never rearms. Record it, retain accepted work and retry repair with backoff. Replay recovered ticks in order. The restored WS boundary and repaired candles cannot prove adjacency. Without proof, seed the next pair silently for crossings. Committed injection can preserve adjacency through restart. |
-| [REC-01–09](engine-test-matrix.md#restart-and-redelivery) | Commit positions, transitions and alerts together, including silent state changes. Restore IDs, times, pending inputs, open candles and ready calculations or their replay data. Resume subscriptions alongside recovery. Measure L3's 30 s from relaunch independently. A socket read alone gives no durability guarantee. |
+- [WS-09](engine-test-matrix.md#websocket-and-candles) guards against a
+  single future frame turning subsequent good ticks into corrections.
+  [BAR-09](engine-test-matrix.md#warm-up-overlap) protects first-tick
+  evaluation from missing early inputs or seeing later prices.
+- Q3 left [empty intervals](engine-semantics.md#candle-changes-and-crossings)
+  to the team. Skipping them on both feeds avoids invented prices. Q5
+  prevents a later filter match from reusing an indicator crossing.
+- [COR-06 and COR-17](engine-semantics.md#websocket-corrections). One close
+  cannot establish a full candle. Keeping uncertainty visible avoids
+  inventing extrema. Repairing the previous pair prevents false crossings
+  while preserving what users actually saw.
+- [GAP-08](engine-semantics.md#crossing-a-gap). Repairing candles can restore
+  an indicator without recovering the ticks that would prove a crossing.
+  Saving silent transitions matters too. A lost false check can suppress
+  the next genuine alert after restart.
 
 ### Daily sessions, credits and news
 
-| Cases | Decision and reason |
-| --- | --- |
-| [DAY-01–10, DAY-11, DAY-12](engine-test-matrix.md#daily-windows-and-replay) | [Live daily checks](engine-semantics.md#daily-data-and-replay) start at the first actual session close strictly after creation. Account for DST and early closes. Confirm after a short delay, defer uncertainty and catch up in order without waiting for another row. Use UTC close time live and trading date in replay. They can fall on different dates. |
-| [DAY-13, DAY-04–05](engine-test-matrix.md#daily-windows-and-replay) | Apply confirmed revisions before new dates. Refresh the last pair without changing the root or old alerts. Revising 99 to 101 before 102 prevents a false live crossing above 100. A fresh replay can fire on the revised day. Align by trading date per symbol, start privately armed and use earlier history only for warm-up and the preceding pair. |
-| [RATE-01–05, RATE-06](engine-test-matrix.md#credits-load-and-failures) | [Share 610 credits per minute](architecture.md#shared-provider-budget). Coalesce identical requests and reserve one credit durably before every endpoint call including warm-up and retries. Respect tighter confirmed limits. On `429` pause the entire budget until the next permitted minute window. Neither restart nor clock rollback refunds an unanswered call. |
-| [Scheduling](engine-test-matrix.md#budget-and-scheduling) | Guarantee a minimum share to each waiting class to prevent starvation. Then prioritize repairs, warm-up, interactive replay, daily checks, field refreshes and news in that order. |
-| [NEWS-01–05, NEWS-06, NEWS-07](engine-test-matrix.md#news) | Accept only [root `{"news":{}}`](engine-semantics.md#news) for real symbols. No replay or Boolean latch. Fire once per item, rule and symbol with available metadata in `values`. Reliable publication strictly after activation qualifies even on the first poll and supplies event time. For unreliable or absent dates, silently baseline on first success and use `first_seen` for new items thereafter. |
-| [NEWS-05–07](engine-test-matrix.md#news-identity-and-time) | Persist baseline, first observations, identities and aliases across restarts. Prefer source plus ID, then URL stripped of known tracking parameters, then a hash of source, publication time and headline. Link a reliably matched late ID once. Shared URLs or headlines cannot merge conflicting stable IDs. |
+- [DAY-11 and DAY-13](engine-semantics.md#daily-data-and-replay). Waiting
+  for a later row delays Friday's alert through the weekend. Applying a
+  confirmed revision after the next day can invent a crossing. Correcting
+  history for future checks leaves earlier live alerts auditable.
+- [RATE-06](engine-semantics.md#shared-provider-budget). A crash can hide
+  a charged request's response. Reserving first prevents overspending.
+  Minimum shares keep a long repair backlog from starving daily checks.
+- [NEWS-06](engine-semantics.md#news). A Boolean latch would suppress a
+  second article. Per-item identity handles repeated pages and late IDs.
+  A silent baseline avoids treating an entire undated archive as fresh.
 
 ## Load and conditional choices
 
-- **L5** · [LOAD-01–12](engine-test-matrix.md#credits-load-and-failures).
-  Index by symbol and share calculations. Require bounded memory, no missing,
-  extra or duplicate firings and live `detected_at − receipt < 1 s` including
-  queueing and recovery. Injection cannot prove live latency. Under
-  [overload](architecture.md#overload-and-storage), bound queues, apply
-  backpressure and keep independent work moving. A slow reader cannot
-  pause the provider. Report gaps for every affected symbol, including
-  the whole lost connection if scope is uncertain.
-- **Conditional fallback** · [GAP-08, COR-07, LOAD-10](engine-test-matrix.md#correction-history-and-recovery).
-  Start with a batched [PostgreSQL inbox](architecture.md#input-and-recovery).
-  Only a measured intake bottleneck justifies replacing it with one local
-  segmented journal. Never dual-write inputs. Consume only the prefix confirmed
-  by successful group `fsync`. PostgreSQL cursors cannot pass it. Reclaim only
-  whole segments covered by every required consumer's contiguous committed
-  prefix. A single stalled input pins its segment. Local disk loss can lose pending work.
-- **Optional final stage** · [REC-15, REC-14, REC-07](engine-test-matrix.md#restart-and-redelivery).
-  Each POST currently stands alone. Retrying after a lost response can
-  duplicate legitimate equal-time ticks. Only if time remains after
-  planned work, consider [idempotent injection](engine-semantics.md#injected-batches) scoped by
-  method, concrete path and `Idempotency-Key`. Commit identity and response
-  with the batch for 24 h. Concurrent duplicates wait, identical retries
-  receive the original result and changed payloads get `409`.
+[Symbol-local work](architecture.md#l4-and-l5-targets) keeps unrelated
+rules out of the latency budget. The project chose a [single durable input
+path](architecture.md#input-and-recovery) because two stores could disagree
+after a crash. Only a measured intake bottleneck justifies the
+[alternative journal](architecture.md#overload-and-storage).
+
+**REC-15 is deferred.** Equal-time ticks can be legitimate, so payload
+equality alone cannot identify a retry. Only if time remains after planned
+work, consider an opt-in `Idempotency-Key` scoped to method and concrete
+path. The proposal commits request identity and response with the batch
+for 24 hours. Concurrent duplicates wait, identical retries receive the
+original result and changed payloads get `409` without changes.
+[REC-07 and REC-14–15](engine-test-matrix.md#restart-and-redelivery)
+distinguish this proposal from today's independent requests.
 
 ## Numbers to validate
 
-- **VAL-11** · [Request bounds](engine-test-matrix.md#request-bounds).
-  OpenAPI at `c2ac058` specifies 4 MiB per POST and 9,998 nested JSON
-  containers on creation. Trial values are 1 MiB per rule, 16 MiB per batch,
-  logical depth 128 and 10,000 nodes. The brief allows arbitrary nesting.
-  Exercise each boundary and measure total work across symbols and concurrent
-  batches. Repeating 126 group prefixes across 9,800 leaves expands a request
-  under 0.5 MiB to about 17 MiB of operand paths and values. Never silently
-  truncate snapshots or accept partial batches.
-- **COR-06** · Keep active windows in RAM, hackathon candle history in
-  PostgreSQL and checkpoints on disk. Start with 60 extra minutes in RAM.
-  This is a tuning value. Older corrections still require repair.
-- **IND-09** · [Parity diagnostic](indicator-research.md#precision-near-zero).
-  Check relative error ≤ 0.5% for every nonzero reference on identical
-  candles. For zero report absolute error against provider precision.
-  Rounding moved a near-zero MACD miss to another bar. Keep exact rule
-  comparisons without an epsilon.
+The [API](../api/openapi.yaml) gives current limits. Trial values below
+are measurement inputs only. The correction window is a tuning parameter,
+never a cutoff for accepting older corrections.
 
 ## Open questions and checks
 
-These probes cover the [unresolved details](engine-semantics.md#open-decisions)
-and the [remaining questions in the matrix](engine-test-matrix.md#decisions-to-settle-before-fixing-expected-results).
+Two matrix cases still lack a complete expected outcome. Keep their
+[agreed behavior](engine-test-matrix.md#decisions-to-settle-before-fixing-expected-results)
+separate from the missing decisions.
 
-| Cases | What would settle the question |
+| Unresolved case | What would settle it |
 | --- | --- |
-| [HTTP-12, VAL-11](engine-test-matrix.md#request-bounds), REC-15 | Measure output bytes, symbol fan-out, precision cost, concurrency and cancellation at request deadlines before setting budgets. Verify real symbol aliases with provider examples. If retry support proceeds, test equivalent encodings, changed payloads, failures and expiry before specifying identity and error handling. |
-| [VAL-08, VAL-14](engine-test-matrix.md#validation) | Remove a parameter used by a stored rule. Restart and retry a batch spanning that rule and another owner. Choose migration and isolation behavior that preserves atomicity. Exercise permanent configuration errors without blind retries. |
-| [IND-09, IND-13, IND-14, IND-20](engine-test-matrix.md#indicators) | Compare incremental and recovered results with matching provider candles. Verify [disputed defaults, bounds and modes](indicator-research.md#defaults-and-exceptions), optional lines, MACD signal period 1 and fast ≥ slow, recursive warm-up depth, flat RSI and zero-base ROC. Stress unstable variance on nearly equal large inputs and intermediate overflow with representable means. |
-| [WS-09, WS-12, WS-13, BAR-09](engine-test-matrix.md#websocket-and-candles) | Sweep clock skew around 60 s and burst suspect frames alongside good traffic. Measure false quarantines before defining retention, disposition and escalation. Vary REST arrival and missing rows to establish evidence for completeness and finality. |
-| [COR-17, COR-19, COR-20](engine-test-matrix.md#websocket-candle-corrections), [GAP-13, GAP-14](engine-test-matrix.md#readiness-and-failed-observations) | Mix versioned and unversioned corrections, withhold confirmation and crash before durable intake. Determine which evidence permits recovery, how long to retry and how to handle permanent gaps without inventing continuity. |
-| [DAY-11, DAY-13, DAY-14–16](engine-test-matrix.md#daily-windows-and-replay) | Cross-check venue calendars and provider rows at holidays, early closes and forex or crypto rollovers. Distinguish proven short listing history or a market closure from a missing row. Resolve conflicting revisions, absent prior pairs, polling delays and source precedence. |
-| [RATE-06, RATE-07–10](engine-test-matrix.md#credits-load-and-failures) | Observe actual credit windows, reset evidence and WS subscription and reconnect charges. Race dispatch across resets with missing metadata and clock skew. Measure starvation under sustained repair before assigning shares. |
-| [LOAD-13, LOAD-14](engine-test-matrix.md#credits-load-and-failures), COR-06 | Measure active calculation windows on busy symbols, older corrections, cold rebuilds, queue age, memory, disk and recovery time. Vary batches, checkpoints and raw history retention. If testing the fallback, stall or fail `fsync` across a deadline and restart during rotation. Verify durable prefixes before choosing sizes or timeouts. |
-| [NEWS-06, NEWS-08, NEWS-09](engine-test-matrix.md#news) | Replay edits, ambiguous aliases, tracking versus article selectors, unreliable times and late redelivery across restart. Use those collisions and source coverage to settle identity rules, timestamp trust, polling, retention and metadata. |
+| [COR-17](engine-test-matrix.md#websocket-candle-corrections) | Mix versioned and unversioned closes, withhold REST confirmation and crash before durable intake. Identify authoritative ordering and replay evidence. Decide when to escalate or stop retrying if confirmation or evidence never arrives. Test the choice across restart without assuming continuity. |
+| [DAY-16](engine-test-matrix.md#daily-windows-and-replay) | Reverse conflicting unversioned closes and confirm each candidate separately. Select an authoritative source, precedence and escalation deadline that give the same result regardless of row order. Check that pending live dates and failed replay recover consistently. |
+
+The remaining entries track unresolved details and measurements for
+adopted policies. The case IDs also trace the original decision questions.
+
+| Area and cases | Evidence needed before choosing the remaining details |
+| --- | --- |
+| [HTTP-12, HTTP-13](engine-test-matrix.md#http-contract) | Measure exact comparisons on long fractional inputs and test late commits beyond the 30-second overlap, clock shifts and restart. Use reconciliation cost and observed delay to choose a full-history polling cadence. |
+| [VAL-11, VAL-09](engine-test-matrix.md#request-bounds) | Trial 1 MiB per rule, 16 MiB per tick batch, logical depth 128 and 10,000 nodes, counting groups and comparisons. Check either side of each boundary and the boundary itself. A compact rule under 0.5 MiB can expand to over 17 MiB of values. Measure output and total bytes, symbol fan-out, operations, long inputs, concurrency and cancellation at deadlines before setting budgets or an explicit overflow policy. Verify real symbol aliases with provider examples. |
+| [VAL-08, VAL-14](engine-test-matrix.md#validation), GAP-11 | Remove a parameter used by a stored rule. Restart and retry a batch spanning that rule and another owner. Choose migration, isolation and permanent configuration error recovery that preserve atomicity and prevent blind retries. |
+| [IND-09, IND-20](indicator-research.md#precision-near-zero) | Compare incremental, corrected and recovered outputs on identical candles. Measure relative error against 0.5% for every nonzero reference, including tiny values, and absolute error at zero against provider precision. Stress flat RSI, zero-base ROC, intermediate overflow and variance of nearly equal large inputs against a high-precision reference before selecting numerical methods. |
+| [IND-13, IND-14](indicator-research.md#defaults-and-exceptions), IND-17, IND-19 | Resolve disputed defaults, parameter bounds, modes and optional or parameter-dependent lines. Check MACD signal period 1 and fast ≥ slow. Compare cold starts and progressively longer histories against [candidate calculations](indicator-research.md#candidate-calculations) to establish lookbacks, initialization and recursive warm-up depth. |
+| [FLD-11](engine-test-matrix.md#fundamentals-and-earnings) | Check numeric strings, overflow beside valid fields, dotted keys and numeric object keys in both orders. Verify that only the affected operand is lost. Distinguish provider evidence of absence from an incomplete response. |
+| [REC-15, REC-14](engine-test-matrix.md#restart-and-redelivery) | If the optional design proceeds, compare equivalent encodings, changed payloads, concurrent requests, rollback, restart and expiry. Decide payload equivalence, error retention and when failed requests release their keys. |
+| [WS-09, WS-11–13](engine-test-matrix.md#websocket-and-candles) | Sweep clock skew around 60 seconds and mix suspect bursts with good traffic. Measure false quarantines before setting retention, release, reclassification, discard and escalation thresholds. |
+| [BAR-09, BAR-07, BAR-11](engine-test-matrix.md#warm-up-overlap), [GAP-08, GAP-13–14](engine-test-matrix.md#readiness-and-failed-observations) | Vary REST arrival, provisional rows and missing history. Establish evidence of coverage, freshness and finality. Withhold repair across restart to choose retry intervals, horizons and handling of permanently missing data. |
+| [COR-06, COR-16, COR-19–20](engine-test-matrix.md#correction-history-and-recovery) | Start with active windows plus 60 extra minutes in RAM. Compare older corrections and cold rebuilds with full ordered history. Vary checkpoint cadence, raw event retention and recomputation depth. Use repeated revisions with and without original events to decide when approximate extrema can safely narrow. |
+| [LOAD-09–10, LOAD-13–14](engine-test-matrix.md#credits-load-and-failures) | Benchmark PostgreSQL intake on busy symbols. Vary queues and batches. Measure oldest pending age, throughput, memory, disk headroom, recovery and receipt-to-detection latency under sustained pressure. If testing the fallback, stall or fail group `fsync`, hold a consumer and restart during rotation. Verify durable progress before choosing sizes and deadlines. |
+| [DAY-11, DAY-13, DAY-09, DAY-14–15](engine-test-matrix.md#daily-windows-and-replay) | Cross-check venue calendars and provider confirmations at holidays, early closes, daylight saving changes and forex or crypto rollovers. Choose session boundaries, source precedence, polling delays and retry schedules. Distinguish short listings from missing rows and test revisions without a reliable previous pair. |
+| [RATE-06, RATE-07–10](engine-test-matrix.md#credits-load-and-failures) | Compare fixed and rolling credit windows, reset evidence and WebSocket subscription and reconnect charges. Race dispatch across resets with stale or unordered headers, missing metadata and clock jumps. Measure starvation under sustained repair before setting minimum shares and retries. |
+| [NEWS-06, NEWS-07–09](engine-test-matrix.md#news-identity-and-time) | Replay edits, ambiguous aliases, tracking keys versus article selectors, unreliable dates and late redelivery across restart. Test an undated baseline item that later gains a reliable time. Use collisions and source coverage to settle eligibility, timestamp trust, sources, polling, retention of items and identities, and metadata fields. |
+
+[Back to Rule behavior](engine-semantics.md) · [Back to the guide](../README.md)
+
+[brief]: https://github.com/twelvedata/hackathon-backend/blob/2e3823144cdefe625be24935c35fd06313dd95b6/README.md

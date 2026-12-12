@@ -1,122 +1,233 @@
 # Alert engine architecture
 
-The L1–L3 implementation covers daily REST evaluation and replay, price-only
-WebSocket and injected ticks, and PostgreSQL recovery. HTTP defaults to
-`127.0.0.1:18080`. See the [README](../README.md) for verification results,
-the [HTTP contract](../api/openapi.yaml), [semantics](engine-semantics.md)
-and [test matrix](engine-test-matrix.md) for intended behavior.
+[Guide](../README.md) · [Previous: Rule behavior](engine-semantics.md) · [Next: Verification](verification.md)
+
+[First alert](#the-first-alert) · [WebSocket](#process-and-ownership) · [Recovery](#input-and-recovery) · [Daily data](#daily-evaluation) · [Credits](#shared-provider-budget) · [L4 and L5](#l4-and-l5-targets)
+
+## The first alert
+
+In the [guide's example](../README.md#trigger-a-crossing), the engine sees 99
+before anyone creates a rule. The first price the new rule sees is 101.
+The crossing works because the last price belongs to the symbol, while the
+flag that records a match belongs to one rule on that symbol.
+
+1. **Save 99.** [`SubmitTicks`](../app/engine/controller/server.go) passes
+   the tick dated `2026-12-12T15:00:00.120Z` to
+   [`Submit`](../app/engine/service/stream.go).
+   [`Store.Process`](../app/engine/repository/stream.go) locks the symbol
+   and loads its last tick and active rules. Both are empty for this fresh
+   `EVAL:` symbol. Even with no rules to visit, `applyTick` sets `Last` and
+   appends the observation. The transaction writes the tick to
+   `engine_eval_ticks` and [saves 99](../app/engine/repository/queries/save_ticks.sql)
+   in `engine_last_ticks`.
+2. **Create `price crosses_above 100`.** [`Create`](../app/engine/service/service.go)
+   validates the condition. The [store](../app/engine/repository/store.go)
+   takes the same symbol lock and [inserts](../app/engine/repository/queries/create_rule.sql)
+   the user's definition into `engine_rules` and its membership into
+   `engine_rule_symbols`. The new row starts armed (`latched=false`).
+   Creation leaves 99 in place and emits nothing.
+3. **Evaluate 101.** The next transaction [loads 99](../app/engine/repository/queries/load_ticks.sql)
+   and [looks up rules](../app/engine/repository/queries/load_rules.sql)
+   by the batch's symbols. `prepare` compiles each distinct condition once
+   per batch. For this symbol, `applyTick` gives
+   [`match`](../app/engine/service/evaluate.go) the previous and current
+   observations. They resolve to `(99, 100)` and `(101, 100)`. Both
+   `99 <= 100` and `101 > 100` hold. The flag is false, so `applyTick`
+   emits one alert and sets the flag to true.
+4. **Read the alert.** The transaction commits the tick, last price, flag
+   and `engine_alerts` row before the HTTP response. The
+   [user's alert query](../app/engine/repository/queries/list_alerts.sql)
+   can read it immediately. The tick supplies
+   `triggered_at=2026-12-12T15:00:00.480Z`. The engine records `detected_at`
+   when it finds the match. The snapshot is
+   `{"condition.left":101,"condition.right":100}`.
+
+The [schema](../app/engine/repository/schema.sql) indexes memberships by
+symbol. Each tick visits only its symbol's rules. Each flag records the
+whole condition. The [flag update](../app/engine/repository/queries/save_latches.sql)
+also saves a change back to false when the rule rearms. Deleting a rule
+leaves its alerts intact.
 
 ## Process and ownership
 
-Run one active Go process per PostgreSQL database via `pgxpool`. Locally, `make run` builds
-a temporary binary without provider credentials and starts it with `serve`.
-Keep `main.go` thin. The Cobra command composes dependencies,
-starts HTTP and workers, and coordinates shutdown. Use `gin.New()` with explicit
-middleware and `log/slog`. Never log credentials or provider request URLs.
+One active engine uses one PostgreSQL database. For real symbols,
+[`LiveSymbols`](../app/engine/service/live.go) combines subscriptions across
+users. A WebSocket price joins the same `applyTick` path at step 3, after
+the engine has stored the frame's price and selected the rules that owned
+it at receipt.
 
-Add packages under `app/<domain>` as needed. Generate strict Gin bindings and
-types from OpenAPI 3.0.3 with `oapi-codegen` in `app/engine/controller/api`.
-Make generates ignored Go bindings from the tracked contract and generator
-configuration. On a fresh clone run `make generate` before direct Go commands.
-Controllers check request envelopes with `kin-openapi` and map errors to HTTP.
-Services use `go-playground/validator/v10` for domain parameters and custom
-checks for rule semantics. Repositories embed separate `.sql` files with
-`//go:embed`. Workers handle feeds, scheduling and retries. Keep network
-calls outside database transactions.
-
-**Rule versioning.** The [store](../app/engine/repository/store.go) publishes
-a new live rule revision after creation or deletion commits. The
-[socket reader](../app/engine/worker/stream_socket.go) captures that revision
-when it reads a frame. The inbox persists it with the input so processing
-and recovery use the same rule set. Deletion preserves earlier work. New rules see only
-later frames.
-
-## Daily evaluation
-
-Validate indicators on either side against the [catalog](../app/engine/service/catalog.go)
-at creation without a REST call. The 102 daily methods define allowed calculation
-parameters and ordered lines. Resolve `output` locally, including an explicit
-sole line. Keep server controls separate from supplied calculation parameters.
-
-Align closed candles and indicator rows by trading date. Count pre-window
-history toward readiness. SMA(N) needs N closes and RSI(N) needs N+1.
-A genuine zero is valid. A confirmed missing, unready, undefined or
-unrepresentable input makes only its comparison false and breaks its crossing
-history. Keep its path as `null` in a firing snapshot. A required source
-failure blocks the rule and symbol even under `any`. Preserve live state
-and fail incomplete replays with `503`. Evaluate a confirmed session close
-without waiting for the next daily row.
+When a rule with a real symbol is created or deleted, the store publishes
+the new revision after commit. The [socket reader](../app/engine/worker/stream_socket.go)
+captures that revision and UTC receipt time before decoding or queueing.
+The [consumer](../app/engine/repository/live.go) checks the revision on
+each input, even within a batch. A rule created while a frame waits cannot
+see it. A rule retired while it waits can still fire for that frame.
+Receipt time supplies `triggered_at`. The provider minute determines
+whether the price corrects an earlier minute.
 
 ## Input and recovery
 
-1. Capture WebSocket receipt time before queueing. Quarantine frames whose
-   provider minute starts more than 60 seconds after receipt. Warn and count
-   each without advancing any market or rule state. Exactly 60 seconds is
-   allowed. This check never applies to injected ticks.
-2. A single writer batches inputs into the PostgreSQL inbox in receipt order,
-   reusing event IDs on retries. Inputs become durable at commit. A crash
-   can lose frames still in memory.
-3. A consumer reads a contiguous pending prefix. A valid WebSocket price is
-   a correction if and only if its minute precedes that symbol's greatest
-   accepted WebSocket minute. With no prior minute or on equality, process
-   an ordinary tick. REST and wall time never move this boundary. Record corrections
-   without evaluating price rules. Ordinary ticks share the injected price
-   evaluator. Commit processed positions, the minute boundary, last price,
-   gap status, latches and alerts together.
-4. On restart drain pending inputs even without a provider key. With a key,
-   restore subscriptions concurrently. Restore the WebSocket boundary without
-   assuming continuity. If continuity is uncertain, preserve latches and seed a new
-   crossing pair on the first ordinary tick. Target recovery within 30 seconds.
+**Injected ticks.** One transaction covers every symbol in a nonempty
+batch. [Ordered locks](../app/engine/repository/queries/lock_symbols.sql)
+serialize overlapping batches and rule changes. `Submit` checks each
+timestamp against the last committed tick and earlier ticks for that symbol
+before evaluation. Equal times remain distinct in array order. A regression
+returns `400` and leaves every symbol unchanged. A lost response can lead
+to repeat input on retry. [Keyed retries](engine-decisions.md#load-and-conditional-choices)
+remain optional after planned work.
 
-For `POST /eval/ticks`, acquire affected symbols in stable order, validate against
-committed timestamps and process the array in order. Equal timestamps remain
-distinct. Commit every symbol's results in **one transaction** before returning
-`200`. Alerts must be readable immediately. A retry after a lost response may
-represent additional ticks. Consider optional `Idempotency-Key` support only
-at the end if time remains.
+**WebSocket prices.** Intake and evaluation commit separately.
 
-## L4 and L5 targets
+1. The [subscription handler](../app/engine/worker/stream_subscriptions.go)
+   routes prices for confirmed subscriptions. It skips malformed frames
+   and quarantines prices whose provider minute starts **more than 60
+   seconds** after receipt. Each rejection produces a warning and increments
+   a counter without advancing state. Exactly 60 seconds passes. This
+   check applies only to WebSocket prices.
+2. A single [writer](../app/engine/worker/stream.go)
+   [appends batches](../app/engine/repository/queries/append_live.sql)
+   in receipt order to `engine_live_ticks`. Each row includes an event ID,
+   symbol, price, receipt time, provider minute, gap flag and rule revision.
+   Retrying the same IDs after an uncertain commit cannot insert them twice.
+   A crash can lose frames still in memory. Upstream replay is not guaranteed.
+3. [`ProcessLive`](../app/engine/repository/live.go) locks the
+   [oldest pending rows](../app/engine/repository/queries/pending_live.sql)
+   in sequence order. A minute earlier than this symbol's greatest accepted
+   WebSocket minute marks a correction. The first minute and equal or later
+   minutes are ordinary. Other symbols, REST and wall time cannot advance
+   this boundary. Corrections advance the cursor without changing the last
+   price or evaluating rules. Ordinary prices reach `LiveBatch` and `applyTick`.
+4. The consumer [marks the rows](../app/engine/repository/queries/save_live.sql)
+   ordinary or corrected and saves the cursor, minute, last tick and gap
+   flag in `engine_last_ticks`. It commits these changes, rule flags and
+   alerts together. Rollback leaves the entire batch pending. The
+   [inbox index](../app/engine/repository/live_schema.sql) covers rows
+   where `is_correction` is still null.
 
-For L4, warm and repair candle history from REST. Merge it with buffered
-WebSocket inputs in receipt order. Exclude current and future candles at each
-position. Apply each finalized close once. A snapshot requested at t0 and
-received at t2 cannot undo a newer correction at t1. Recompute affected
-candles, indicators and previous pairs before dependent checks. Restore
-their state or replay history before resuming. Keep independent rules running.
-Ignore stale connection and subscription callbacks. Retain accepted inputs.
+On restart the consumer drains pending rows even without a provider key.
+With a key the engine restores subscriptions concurrently. The first price
+on a new subscription marks a gap. A correction carries the gap forward
+until the next ordinary tick. The gap itself leaves rule flags intact.
+With no proven predecessor, that tick can satisfy a threshold but can
+only seed a crossing. Committed injected history retains its predecessor
+across a restart. See [how to time recovery](verification.md#reading-the-results)
+against the [30-second target](verification.md#acceptance-checklist).
 
-For L5, index rules by symbol in RAM, share calculations and partition work
-by symbol. Track progress per consumer. Reclaim only the contiguous prefix
-committed by every required consumer. Pending work pins its inputs.
+## Daily evaluation
 
-### Overload and storage
+At creation the engine checks the [daily catalog](../app/engine/service/catalog.go)
+locally. The [REST client](../app/marketdata/repository/daily.go) later
+fetches prices and distinct indicator requests outside a database transaction.
+It aligns closed candles and outputs by trading date and supplies up to one
+extra preceding session for crossings. The [daily evaluator](../app/engine/service/daily.go)
+uses the same `match` and snapshot code as ticks.
 
-Bound in-memory queues and batches. Measure queue depth, oldest pending age,
-intake and processing rates, commit latency, disk headroom, gaps, reconnects
-and WebSocket receipt-to-detection latency including queueing. Alert before
-the backlog exhausts disk or latency exceeds the one-second target. Apply
-backpressure at capacity. Slowing intake cannot pause the provider. Keep a
-busy symbol or a REST `429` from blocking the shared WebSocket reader.
-If continuity is lost, mark a gap for every affected symbol, including all
-subscriptions on a lost connection when the scope is uncertain. Reconnect
-and recover what the provider can supply. No finite buffer can absorb a
-sustained deficit. Never silently discard ticks.
-
-**Fallback.** Only if measurements identify PostgreSQL intake as the
-bottleneck, replace the inbox with one local segmented append-only journal.
-Never write an input to both stores. Group appends for `fsync` and treat
-them as durable only after it succeeds. Recover valid records from the journal
-and resume from PostgreSQL consumer positions committed with state and
-alerts. Rotate segments and
-delete only those fully covered by every required consumer's contiguous
-watermark. Pending work pins segments. Disk pressure still requires
-backpressure and may force a reconnect. Local disk loss can lose pending
-input. Tune queue and batch sizes, checkpoint frequency and history depth
-from measurements. Intake throughput under load remains unverified.
-Indicator initialization and correction history need provider comparisons.
+- **Live.** `RunDaily` polls at startup and waits a minute between polls.
+  `catchUp` visits closes in date order after the [daily start time](engine-semantics.md#ownership-and-activation).
+  [`SaveDaily`](../app/engine/repository/daily.go) rechecks membership and
+  the saved date under the symbol lock, then commits the date, flag and
+  alerts together. A failed fetch leaves that symbol's date in place.
+- **Backtest.** `replay` starts each symbol's window with a private false
+  flag and returns results without writing live state. When the loader detects
+  missing required history, the whole request fails with `503`. See
+  [session coverage](engine-semantics.md#daily-data-and-replay) for gaps
+  the loader can miss.
 
 ## Shared provider budget
 
-Persist one engine-wide allowance of 610 credits per minute across restarts.
-Coalesce identical requests, reuse fresh results and charge each outgoing
-call, including warm-up and retries. On `429`, wait for the next minute.
+The [brief][data] allows 610 credits per minute across the engine.
+The [client](../app/marketdata/repository/client.go) reserves one credit
+before each outgoing REST call, including retries. The
+[cache](../app/marketdata/repository/cache.go) shares identical in-flight
+requests and reuses successful responses for up to a minute. A session
+close can invalidate them sooner.
+
+The [reservation query](../app/engine/repository/queries/credits.sql)
+locks one `engine_credits` row and reads the database clock. It counts
+**fixed UTC minutes**. Restart and clock rollback cannot replenish the
+budget. Exhaustion or a [recorded 429](../app/engine/repository/credits.go)
+blocks new reservations until the next UTC minute. A waiting caller must
+reserve again.
+
+The provider's window and reset signals are still
+[open questions](engine-decisions.md#open-questions-and-checks).
+The [budget cases](engine-test-matrix.md#budget-and-scheduling) cover
+stricter confirmed limits, later resets and scheduling across workers.
+Future warm-up and repair requests share the same allowance.
+
+## L4 and L5 targets
+
+The [brief][levels] sets the targets for indicators and load. Today
+`LiveBatch` evaluates price-only rules and leaves intraday indicator flags
+alone. An injected batch that needs an intraday indicator returns `503`.
+The engine records WebSocket corrections without rebuilding candles.
+
+**L4 indicators.** Buffer real ticks from subscription onward while fetching
+finalized `/time_series` history. Merge in receipt order, excluding current
+and future candles at each position. Apply each close once. A late snapshot
+must never undo a newer correction. Injected symbols use only their own
+ticks. On both feeds the next ordinary tick in a later interval closes the
+last populated candle before evaluation. Empty intervals and timers add
+nothing. Ignore stale connection and subscription callbacks. Keep independent
+rules running during warm-up and repair.
+
+Update SMA, EMA, RSI, MACD, BBANDS and ROC incrementally for `1min`, `5min`
+and `1h`. Compare with the API on identical closed candles within 0.5%.
+[Historical measurements](indicator-research.md#candidate-calculations)
+inform initialization. [Near-zero values](indicator-research.md#precision-near-zero)
+and the history needed for recovery still need live comparisons.
+
+For a correction, restore a trusted checkpoint before the change and
+recompute affected candles, indicators and both previous operands in
+order before dependent checks resume. Preserve current price, evaluation
+position, flags and past alerts. Keep open candles and calculation state
+or enough data to replay them. See the [overlap examples](engine-test-matrix.md#warm-up-overlap)
+and [repair cases](engine-test-matrix.md#correction-history-and-recovery).
+
+**L5 load.** Partition work by symbol, index rules in memory and share
+calculations. Keep memory bounded with hundreds of users and thousands
+of rules across a broad set of symbols. Compare firings against a reference
+trace for missing, extra and duplicate alerts. Measure the distribution and
+maximum of `detected_at − WebSocket receipt`, including queueing and recovery.
+Each alert must take less than one second. Injected timestamps cannot
+establish live latency.
+
+### Overload and storage
+
+The [worker](../app/engine/worker/stream.go) queues up to 4,096 ticks and
+collects up to 128 per write with a 5 ms batch window. A full queue slows
+the socket reader. These settings are starting points for the
+[load tests](engine-test-matrix.md#credits-load-and-failures).
+
+Measure queue depth, oldest pending age, intake and processing rates,
+commit latency, memory growth, disk headroom, gaps and reconnects.
+Use those measurements to choose queue and batch sizes, checkpoint
+frequency and history depth in memory and on disk. Warn before disk
+fills or latency reaches one second.
+Keep a busy symbol or a REST `429` from blocking the shared reader.
+Apply backpressure at capacity. No finite buffer can absorb sustained
+overload, and slowing reads cannot pause the provider. Report gaps for
+every affected symbol, including the whole connection if the scope is
+uncertain. Reconnect and recover available data in order. Never silently
+drop ticks.
+
+Track progress per consumer. Reclaim only the contiguous prefix committed
+by **every** required consumer. If one commits input 1 and stalls at 2
+while another finishes 4, only input 1 is safe to reclaim.
+
+**Conditional fallback.** Only a measured PostgreSQL intake bottleneck
+justifies replacing the inbox with one local segmented append-only journal.
+Never write an input to both stores. Group appends for `fsync`. Only a
+successful flush makes that prefix durable. Neither readers nor PostgreSQL
+cursors may pass it. Commit cursors with state and alerts. On restart
+resume in order after each consumer's last committed position, using
+only valid records from the durable prefix.
+Rotate safely and delete only whole segments covered by every consumer's
+contiguous committed prefix. One pending input pins its segment. Disk
+pressure can still force backpressure and reconnection. Losing the local
+disk can lose pending inputs. See [LOAD-13 and LOAD-14](engine-test-matrix.md#credits-load-and-failures).
+
+[Next: Verification](verification.md) · [Verification status](../README.md#verification-status)
+
+[data]: https://github.com/twelvedata/hackathon-backend/blob/2e3823144cdefe625be24935c35fd06313dd95b6/README.md#data
+[levels]: https://github.com/twelvedata/hackathon-backend/blob/2e3823144cdefe625be24935c35fd06313dd95b6/README.md#levels

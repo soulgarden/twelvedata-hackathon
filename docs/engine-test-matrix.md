@@ -1,10 +1,17 @@
 # Alert engine test matrix
 
-Use these cases to test the [engine semantics](engine-semantics.md). The [decision log](engine-decisions.md) explains project choices and open questions. Each row describes an expectation, without claiming a passing result.
+[Guide](../README.md) · [Rule behavior](engine-semantics.md) · [Verification](verification.md)
+
+These cases describe expected behavior. Use the [acceptance checklist](verification.md#acceptance-checklist)
+to see what each level requires and [verification status](../README.md#verification-status)
+to see which checks ran on which build.
 
 ## How to use this matrix
 
-Choose a [level](#coverage-by-level), start with [public cases](#public-crosswalk) and run its P0 cases first. Search for a case ID to find its input and oracle. Read [open decisions](#decisions-to-settle-before-fixing-expected-results) before treating a proposal as mandatory.
+Choose a [level](#coverage-by-level) and find its [public cases](#public-crosswalk).
+Start with P0. Search by case ID for the inputs and expected result.
+The [decision log](engine-decisions.md) explains the choices behind the cases.
+Check [open questions](engine-decisions.md#open-questions-and-checks) before treating a proposal as mandatory.
 
 For a quick offline regression, start with VAL-13, OWN-03, OWN-09, INJ-15, INJ-16, OP-02, OP-08, GAP-03, INJ-05, INJ-12, WS-03, WS-06, BAR-06, BAR-07, BAR-08, BAR-10, IND-15, COR-01, COR-03, COR-09, DAY-01, FLD-03, REC-01 and LOAD-07. Use isolated storage, synthetic identities and controlled providers. Reserve live checks for an authorized deployment. Record build, case and variant, clock, initial state, input order, expected and actual firing keys and the first divergent transition.
 
@@ -14,9 +21,9 @@ For a quick offline regression, start with VAL-13, OWN-03, OWN-09, INJ-15, INJ-1
 | C | [Organizer clarification][clarified] at `2e38231` on indicator lines and mixed clocks. The public fixtures and runner are unchanged. |
 | O | [Direct organizer answers of 2026-12-12](#direct-organizer-answers) (Q3–Q6), supplied separately from the README and public fixtures. The `Q` basis below is reserved for open decisions. |
 | F | [Cases][cases], [candles][candles] or [runner][runner] at `a2362a2`. Evidence for those inputs only. |
-| S | Approved project decision or its direct consequence. See [semantics](engine-semantics.md), [architecture](architecture.md) and [project instructions](../AGENTS.md). Verify implementation separately. |
+| S | Approved project decision or its direct consequence. See [Rule behavior](engine-semantics.md), [Architecture](architecture.md) and the [decision log](engine-decisions.md). |
 | A | Project [OpenAPI contract](../api/openapi.yaml). Check project decisions separately from organizer requirements. |
-| Q | **Open**. Check any explicit S invariants and record unresolved outcomes separately. See the [open questions](#decisions-to-settle-before-fixing-expected-results). |
+| Q | **Open**. Check any explicit S invariants and record unresolved outcomes separately. See the [open questions](engine-decisions.md#open-questions-and-checks). |
 | T | Suggested diagnostic, resilience check or test workload. Numbers chosen for a test do not set grading targets. |
 
 P0 covers the core contract and data loss. P1 covers level-specific behavior and fault paths. P2 covers further probes and product polish. The basis column identifies the main expectation. Inline **S**, **T** and **Q** labels distinguish agreed behavior, proposed probes and undecided details within a row. Priority sets test order. A level still requires all of its behavior.
@@ -321,7 +328,7 @@ COR-01 and COR-02 start with known older WebSocket minutes and existing closed c
 
 **COR-06 · Before stored history.** Start both RAM and disk history at 12:33. Close 12:33, 12:34 and 12:35 at 99 each. With 12:36 open at 110, receive a correction of 12:32 to 105. Request the missing candle from REST. In one run confirm the corrected 12:32 bar with close 105 and complete coverage through 12:35. Rebuild once to give one-minute SMA(4) `(105+99+99+99)/4=100.5`. In another run REST times out or supplies no bar and coverage remains unknown. Record the gap, retry with backoff and defer checks requiring 12:32. The correction alone cannot create a candle. In both runs keep 110 current, preserve the root and issue no retroactive alert.
 
-**Intake (S, GAP-08, COR-07, COR-17, LOAD-10).** Start with a batched PostgreSQL inbox. Only a measured intake bottleneck justifies replacing it with one local segmented journal. Never dual-write. Count an append as durable after inbox commit or successful group `fsync`, respectively. Keep pending inputs through restart and [rotation](architecture.md#input-and-recovery). Reclaim inbox inputs only through every required consumer's contiguous committed prefix. Reclaim journal segments only when that prefix covers the whole segment.
+**Intake (S, GAP-08, COR-07, COR-17, LOAD-10).** Start with a batched PostgreSQL inbox. Only a measured intake bottleneck justifies replacing it with one local segmented journal. Never dual-write. Count an append as durable after inbox commit or successful group `fsync`, respectively. Keep pending inputs through restart and [rotation](architecture.md#overload-and-storage). Reclaim inbox inputs only through every required consumer's contiguous committed prefix. Reclaim journal segments only when that prefix covers the whole segment.
 
 See LOAD-13 for a stalled consumer during rotation and LOAD-14 for a crash during journal flush.
 
@@ -509,7 +516,7 @@ Use a small independent reference evaluator. Enumerate short traces exhaustively
 
 Run manual injection checks in an isolated test environment or use unique `EVAL:<run-suffix>` symbols for each trial on a shared test deployment. Leave the brief's example symbols unused there. For crash tests use an isolated process as in [restart and redelivery](#restart-and-redelivery).
 
-Use the [Makefile](../Makefile) from the project root. Keep the organizer checkout read-only. Check [fixture validity][cases] before live comparison. Crypto and forex expectations shift at **2026-12-13 00:00 UTC**, stocks and ETFs on **2026-12-14**. The runner prints a warning and continues. Preserve the pinned offline oracle and report changed live windows or upstream revisions separately.
+Follow the [verification commands](verification.md) from the project root. Keep the organizer checkout read-only. Check [fixture validity][cases] before live comparison. Crypto and forex expectations shift at **2026-12-13 00:00 UTC**, stocks and ETFs on **2026-12-14**. The runner prints a warning and continues. Preserve the pinned offline oracle and report changed live windows or upstream revisions separately.
 
 | ID | Priority | Layer | Basis | Input or schedule | Pass criterion or decision |
 | --- | --- | --- | --- | --- | --- |
@@ -542,15 +549,9 @@ The 243 scenarios comprise 121 P0, 108 P1 and 14 P2 cases. By primary basis ther
 
 **Primary Q cases.** In [COR-17](#websocket-candle-corrections), decide how to order mixed versions and handle missing confirmation or lost evidence before durable intake. In [DAY-16](#daily-windows-and-replay), decide which source resolves conflicting unversioned closes. Verify the agreed hold and recovery behavior separately.
 
-**Open details and diagnostic variants (Q)**
+For these cases and inline Q labels, see [Open questions and checks](engine-decisions.md#open-questions-and-checks).
 
-- **WebSocket.** Define quarantine duration, release, reclassification and escalation thresholds (WS-09, WS-11, WS-13). Identify evidence for REST coverage, freshness and finality (GAP-14, BAR-07, BAR-09, BAR-11).
-- **Storage and repair.** Measure queue and batch sizes, checkpoint cadence, RAM tuning, raw event retention, recomputation and retry horizons. Decide how to handle permanently missing history, uncertain repeated extrema and sustained disk pressure (GAP-08, GAP-13, COR-06, COR-16, COR-19, COR-20, LOAD-09, LOAD-10, LOAD-13, LOAD-14).
-- **Daily.** Choose calendar and confirmation sources, polling delays, retries and crypto and forex session boundaries. Resolve revisions without a reliable previous pair (DAY-09, DAY-11, DAY-13 through DAY-16).
-- **Budget.** Establish the window model, reset evidence when clocks disagree or metadata is absent, header ordering, minimum shares, retry schedules and WebSocket charges including reconnects (RATE-06 through RATE-10).
-- **News.** Specify sources, polling, tracking keys, ambiguous aliases, time reliability and changes to baseline eligibility, retention of items and deduplication records, and exact metadata fields (NEWS-06 through NEWS-09).
-- **API.** Validate [request bounds](#request-bounds), work and output budgets and deadlines (HTTP-12, VAL-09, VAL-11). Resolve provider aliases (VAL-11). If keyed retries proceed, specify payload comparison and error handling after rollback (REC-14, REC-15).
-- **Indicators.** Resolve catalog changes and permanent configuration failures (VAL-08, VAL-14, GAP-11), unverified parameter combinations such as MACD H=1 or F≥S, lookbacks, initialization and history depth (IND-13, IND-17, IND-19).
+[Back to Verification](verification.md) · [Back to the guide](../README.md)
 
 [brief]: https://github.com/twelvedata/hackathon-backend/blob/a2362a20684c62d310cec9b8fb655de5d6fabbf2/README.md
 [clarified]: https://github.com/twelvedata/hackathon-backend/blob/2e3823144cdefe625be24935c35fd06313dd95b6/README.md

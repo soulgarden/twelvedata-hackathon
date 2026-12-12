@@ -1,5 +1,7 @@
 # Run locally with Docker
 
+[Guide](../README.md) · [Previous: Verification](verification.md)
+
 From the repository root, run these commands with Docker Compose v2 and Make.
 
 ```sh
