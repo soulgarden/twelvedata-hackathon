@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	_ "embed"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -27,6 +28,19 @@ type ruleSymbol struct {
 	ruleID, symbol string
 }
 
+type ruleState struct {
+	latched         bool
+	createdAt       *time.Time
+	deletedAt       *time.Time
+	createdRevision int64
+	deletedRevision *int64
+}
+
+type receiptBounds struct {
+	legacy   *time.Time
+	revision *int64
+}
+
 const (
 	alertBatchSize = 256
 	symbolColumn   = "symbol"
@@ -44,40 +58,22 @@ func (s *Store) Process(ctx context.Context, symbols []string, apply func(map[st
 		if err := loadTicks(ctx, tx, symbols, states); err != nil {
 			return err
 		}
-		latched, err := loadRules(ctx, tx, symbols, states)
+		before, err := loadRules(ctx, tx, symbols, states, receiptBounds{})
 		if err != nil {
 			return err
 		}
 
-		// Flush large batches inside the same transaction. An error on even
-		// the last observation must roll back all earlier chunks.
-		var alerts []engine.Alert
-		var emitErr error
-		emit := func(a engine.Alert) error {
-			if emitErr != nil {
-				return emitErr
-			}
-			alerts = append(alerts, a)
-			if len(alerts) == alertBatchSize {
-				emitErr = saveAlerts(ctx, tx, alerts)
-				clear(alerts)
-				alerts = alerts[:0]
-			}
-			return emitErr
-		}
-		if err := apply(states, emit); err != nil {
+		alerts := alertBuffer{ctx: ctx, tx: tx}
+		if err := apply(states, alerts.emit); err != nil {
 			return err
-		}
-		if emitErr != nil {
-			return emitErr
 		}
 		if err := saveTicks(ctx, tx, states); err != nil {
 			return err
 		}
-		if err := saveLatches(ctx, tx, states, latched); err != nil {
+		if err := saveLatches(ctx, tx, states, before); err != nil {
 			return err
 		}
-		return saveAlerts(ctx, tx, alerts)
+		return alerts.flush()
 	})
 }
 
@@ -97,30 +93,31 @@ func loadTicks(ctx context.Context, tx pgx.Tx, symbols []string, states map[stri
 	return rows.Err()
 }
 
-func loadRules(ctx context.Context, tx pgx.Tx, symbols []string, states map[string]*engine.StreamState) (map[ruleSymbol]bool, error) {
+func loadRules(ctx context.Context, tx pgx.Tx, symbols []string, states map[string]*engine.StreamState, bounds receiptBounds) (map[ruleSymbol]ruleState, error) {
 	// Fetch each definition once even when many of its symbols share a batch.
-	rows, err := tx.Query(ctx, loadRulesSQL, symbols)
+	rows, err := tx.Query(ctx, loadRulesSQL, symbols, bounds.legacy, bounds.revision)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	latched := make(map[ruleSymbol]bool)
+	before := make(map[ruleSymbol]ruleState)
 	for rows.Next() {
 		var r engine.ActiveRule
 		var matched []string
 		var flags []bool
-		if err := rows.Scan(&r.ID, &r.UserID, &r.Name, &r.Symbols, (*[]byte)(&r.Condition), &matched, &flags); err != nil {
+		var state ruleState
+		if err := rows.Scan(&r.ID, &r.UserID, &r.Name, &r.Symbols, (*[]byte)(&r.Condition), &matched, &flags,
+			&state.createdAt, &state.deletedAt, &state.createdRevision, &state.deletedRevision); err != nil {
 			return nil, err
 		}
 		for i, symbol := range matched {
 			r.Latched = flags[i]
-			if r.Latched {
-				latched[ruleSymbol{r.ID, symbol}] = true
-			}
+			state.latched = r.Latched
+			before[ruleSymbol{r.ID, symbol}] = state
 			states[symbol].Rules = append(states[symbol].Rules, r)
 		}
 	}
-	return latched, rows.Err()
+	return before, rows.Err()
 }
 
 func saveTicks(ctx context.Context, tx pgx.Tx, states map[string]*engine.StreamState) error {
@@ -172,12 +169,12 @@ func appendObservations(ctx context.Context, tx pgx.Tx, batches [][]engine.Tick)
 	return err
 }
 
-func saveLatches(ctx context.Context, tx pgx.Tx, states map[string]*engine.StreamState, before map[ruleSymbol]bool) error {
+func saveLatches(ctx context.Context, tx pgx.Tx, states map[string]*engine.StreamState, before map[ruleSymbol]ruleState) error {
 	var ids, symbols []string
 	var flags []bool
 	for symbol, state := range states {
 		for _, r := range state.Rules {
-			if before[ruleSymbol{r.ID, symbol}] != r.Latched {
+			if before[ruleSymbol{r.ID, symbol}].latched != r.Latched {
 				ids = append(ids, r.ID)
 				symbols = append(symbols, symbol)
 				flags = append(flags, r.Latched)
@@ -189,6 +186,35 @@ func saveLatches(ctx context.Context, tx pgx.Tx, states map[string]*engine.Strea
 	}
 	_, err := tx.Exec(ctx, saveLatchesSQL, ids, symbols, flags)
 	return err
+}
+
+// Flush large batches inside the same transaction. An error on even
+// the last observation must roll back all earlier chunks.
+type alertBuffer struct {
+	ctx   context.Context
+	tx    pgx.Tx
+	items []engine.Alert
+	err   error
+}
+
+func (b *alertBuffer) emit(a engine.Alert) error {
+	if b.err != nil {
+		return b.err
+	}
+	b.items = append(b.items, a)
+	if len(b.items) == alertBatchSize {
+		return b.flush()
+	}
+	return nil
+}
+
+func (b *alertBuffer) flush() error {
+	if b.err == nil {
+		b.err = saveAlerts(b.ctx, b.tx, b.items)
+		clear(b.items)
+		b.items = b.items[:0]
+	}
+	return b.err
 }
 
 func saveAlerts(ctx context.Context, tx pgx.Tx, alerts []engine.Alert) error {
