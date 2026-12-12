@@ -1,0 +1,206 @@
+# AGENTS.md — Twelve Data alert engine
+
+Build a Go service that delivers one alert per firing, even across a crash.
+Work in this repository. Keep the organizer's checkout and fixtures unchanged.
+
+## Before changing code
+
+- Read the [official brief](https://github.com/twelvedata/hackathon-backend/blob/a2362a20684c62d310cec9b8fb655de5d6fabbf2/README.md)
+  and [public checks](https://github.com/twelvedata/hackathon-backend/tree/a2362a20684c62d310cec9b8fb655de5d6fabbf2/evals).
+  The local reference checkout is `../../twelvedata/hackathon-backend` from this repository root.
+  Follow organizer clarifications and the written contract where the public runner is more permissive.
+- Discuss the approach with the user first. Draft a spec when needed and agree on the
+  approach before implementing. Identify the affected level or invariant, verify it with a
+  reproducible check, and keep previously working levels green.
+- At least one of L1 or L2 must pass. Each level scores only if it passes in full.
+  Ties favor code quality, then latency. Prioritize a working public service early.
+- Keep a level-by-level status in the project README as implementation progresses.
+  Record what was tested, on which build, and any missing evidence. Distinguish local tests,
+  live checks and unverified assumptions. Hidden checks use different inputs.
+
+## Coordination
+
+- The lead sets scope and acceptance criteria, delegates edits, and verifies integrated results.
+  Run disjoint work in parallel with clear ownership of files and interfaces.
+- Choose the model and reasoning effort for each assignment by complexity and available
+  provider limits. Prefer Astra, Opus or Sol for implementation. Gemini and Grok can also
+  handle reviews and small tasks.
+- Have an independent reviewer check the actual diff, tests or running build for each stage.
+  Resolve findings and recheck the result before advancing.
+- After independent verification, commit significant approved changes in focused commits
+  limited to the approved files. Preserve unrelated work and leave pending drafts unstaged.
+  Obtain separate authorization to push.
+
+## Acceptance checklist
+
+| Level | Evidence required to claim support |
+| --- | --- |
+| L1 Daily | REST prices and any daily API indicator with its parameters, nested `all` / `any`, exact backtest results by symbol and date over the last N closed trading days. |
+| L2 Stream | Public HTTPS API and real Twelve Data WebSocket prices. Check every tick. Prove crossings, rearming, user isolation and no duplicates on crypto and forex. REST polling and injected ticks alone cannot prove L2. |
+| L3 Restart | Send `SIGKILL` to the test engine and relaunch with the same storage. Rules and alerts survive, no repeats or losses of committed alerts, live stream resumes within 30 seconds. |
+| L4 Indicators | Build candles from ticks for `1min`, `5min`, `1h`. Warm live symbols from `/time_series`. Compute `sma`, `ema`, `rsi`, `macd`, `bbands`, `roc` incrementally. Compare each to the API on identical closed candles within 0.5%. |
+| L5 Stream load | Hundreds of users, thousands of rules, broad symbol coverage. Each tick visits only its symbol's rules. Demonstrate bounded memory, latency under 1 second and zero missing, extra or duplicate alerts. |
+| L6 Fundamentals | Daily rules resolve arbitrary endpoint paths, array indexes and field-to-field comparisons. Missing data behaves correctly. |
+| L7 Daily load | Hundreds of users and thousands of instruments stay within 610 credits/minute engine-wide. Prices reflect the last trading day, fundamentals are at most one day old. Verify behavior on `429`. |
+| L8 Earnings and news | Support `/earnings` through `field` and fresh news through the same rules API. Document the news condition. Fire once per matching item per rule and symbol across polling and restarts. |
+| L9 UI | Demonstrate a trader creating a rule, reviewing active rules and inspecting fired alerts without writing JSON. |
+
+## Rules and time
+
+- Use one evaluator for live ticks, injected ticks and daily replay. Support recursive
+  `all`, `any` and `left op right`. Both sides accept `value`, `price`, `indicator` and `field`
+  in their applicable contexts. Percentage change uses `roc`.
+- Support `gt`, `gte`, `lt`, `lte`. For `crosses_above` require previous `left <= right`
+  and current `left > right`. For `crosses_below` require previous `left >= right`
+  and current `left < right`. Track both operands even when another branch short-circuits.
+  A first observation can satisfy a threshold. A crossing needs a previous observation.
+- Track the **whole condition** per `(rule_id, symbol)`. Emit once on becoming true.
+  Rearm only after false. For `price > 100`, prices `99, 101, 102, 98, 105` fire at
+  `101` and `105`, including if the engine restarts after `101` or `98`.
+- Stream price is the current tick. Indicators use closed candles. Daily price is the
+  close of the latest completed `1day` candle. Price-only rules work on ticks and in daily backtests.
+  Replay in chronological order with prior context for crossings. Keep replay state and
+  alerts isolated from live state. Use each symbol's closed API candles as its trading
+  calendar and align series by date. The public 30-day window uses US trading days for
+  stocks and ETFs and calendar days for crypto and forex.
+- Resolve `field` as endpoint plus path, e.g. `earnings.earnings.0.surprise_prc`.
+  Index arrays from zero. Use the same current snapshot for every day of a backtest.
+  A missing path in a successful response makes its comparison false. Never substitute zero.
+  On transient fetch failures such as timeouts or `429`, preserve rule state. Report a failed
+  backtest if required inputs are unavailable.
+- For news, deduplicate by item, rule and symbol across polling and restarts. Apply item
+  uniqueness independently of the whole-condition edge used for ordinary rules.
+- Agree on open semantics before implementing them and document decisions in OpenAPI or the
+  README. Cover mixed daily and stream contexts, live daily evaluation timing, multi-output
+  indicators and missing candle intervals.
+
+## HTTP contract
+
+OpenAPI is the source of truth for the Engine API and recursive rule schema. Update the
+spec first, regenerate Go bindings, and make manual changes in the handwritten code. Scope
+every user operation to the path's `user_id`, including lookup, backtest and delete. Use the
+exact JSON envelopes. The Engine API is public and requires no authentication.
+
+| Request | Required behavior |
+| --- | --- |
+| `POST /users/{user_id}/rules` | Accept `name`, `symbols`, `condition`. Return `201` with `rule_id`. |
+| `GET /users/{user_id}/rules` | Return `rules` with IDs and original definitions. A fresh user gets `200 {"rules":[]}`. |
+| `DELETE /users/{user_id}/rules/{rule_id}` | Return 2xx on success. Remove the rule from listing and future evaluation. |
+| `GET /users/{user_id}/alerts?since=...` | Return `alerts` where `detected_at >= since`, oldest first. Use an empty array for no results. |
+| `GET /users/{user_id}/rules/{rule_id}/backtest?days=30` | Return `alerts` with `symbol`, candle date `triggered_at` as `YYYY-MM-DD`, and `values`. |
+| `POST /eval/ticks` | Accept `{"ticks":[...]}` with `symbol`, `price`, `timestamp`. Return `200 {"accepted":N}` only after commit and immediate read visibility. |
+
+- Live alerts include unique `alert_id`, `rule_id`, `symbol`, `triggered_at` (event time),
+  `detected_at` (detection time) and `values` at firing. Use UTC RFC 3339. Format ordinary
+  alert timestamps with three or six fractional digits when they represent the exact value,
+  for compatibility with the runner on older Python versions. Preserve full input precision
+  for ordering and event timestamps. Record any runner parse limitation for higher precision.
+- Return `400` for malformed JSON, empty symbols, missing operands, unknown operators or
+  operands and unsupported intervals. Every `400` returns `{"error":"..."}` with an
+  actionable reason. Identify the offending field or tick index.
+- Deploy `POST /eval/ticks` without authentication. The organizer sends only
+  `Content-Type: application/json`. Keep the Twelve Data API key server-side.
+- Route injected ticks through the WebSocket processing pipeline. `EVAL:` symbols use normal
+  rules and get their prices exclusively from injected ticks. Skip WebSocket subscriptions and
+  REST warm-up for these symbols. Use event time. When the first tick of the next interval
+  arrives, close the previous candle and update its indicators before evaluating that tick.
+  Set `triggered_at` to the arriving tick's timestamp when it fires a rule.
+- Serialize validation and processing per symbol across concurrent batches. Reject a timestamp
+  earlier than the previous tick with `400`. Process all ticks in order per symbol and commit
+  the whole batch before responding with success. A rejected batch leaves durable and
+  in-memory state unchanged even if its final tick fails and it spans multiple symbols.
+
+## Implementation and review
+
+- Follow the organizer's Go conventions. Use `app/<domain>/{controller,service,repository,worker}`
+  where needed, a thin `main.go`, Cobra run modes, `gin.New()` with explicit middleware,
+  `log/slog`, and standard `testing` without testify or mock generators. Prefer the standard library.
+- Keep operand resolution, comparisons and data sources independently extensible. Adding one
+  operator should not require edits across transports, storage and evaluation loops.
+  Introduce abstractions only for behavior used today.
+- Proposed baseline for this project is PostgreSQL with `pgxpool` and an in-memory rule index
+  by symbol. This is a design choice. Keep SQL out of condition evaluation. Preserve tick
+  order per symbol, share identical indicator calculations, bound queues and history, and
+  apply backpressure without silently dropping ticks.
+- Commit alerts and the state needed to resume together. Include rearming, previous values,
+  timestamps, open candles and indicator state or equivalent replay data for both live and
+  `EVAL:` symbols. Recover from durable state after `kill -9`. Restore live subscriptions
+  promptly without waiting for bulk warm-up. Document any upstream replay limitations.
+- Share the credit budget across all users, workers, warm-ups and retries. The brief charges
+  one credit per endpoint call, including fundamentals and analyst data. Cache by request
+  parameters and coalesce concurrent identical requests. On `429`, wait until the next minute.
+- Keep credentials out of code, logs, URLs in error messages, test artifacts and Git.
+  Use runtime secrets and synthetic test values. Never commit transcripts or local eval state.
+
+## Verification and handoff
+
+Run all validators through the Makefile from this repository root. Use `make check`
+for aggregate offline validation. The Go checks require empty output from
+`gofmt -l .`, passing `CGO_ENABLED=1 go test -race ./...`, and passing
+`golangci-lint run ./...` with default settings. Tests and lint run in each Go
+module, including the service once its module exists.
+
+Set `BASE_URL` to the running test engine URL without credentials, a query or a
+fragment. `EVAL_DIR` defaults to the neighboring organizer checkout's `evals`
+directory. Set it to the `evals` directory of a separate checkout if needed.
+For each new public run, create a fresh, empty, absolute `STATE_DIR` outside
+both checkouts.
+
+For the full sequence in one interactive session, run
+`make check-full BASE_URL="$BASE_URL" STATE_DIR="$(mktemp -d)"`. Pass `EVAL_DIR`
+if you use a separate organizer checkout. After the offline and full public
+checks pass and stream state is saved, the target prompts you to send `SIGKILL`
+to the authorized test engine and relaunch it with the same storage and URL.
+Type `restarted` after relaunch to run the restart check.
+
+For separate invocations, start with the following commands. Use `make check-all`
+with the same arguments in place of `make eval` to include offline checks before
+the full original public run.
+
+```sh
+EVAL_DIR="${EVAL_DIR:-../../twelvedata/hackathon-backend/evals}"
+STATE_DIR="$(mktemp -d)"
+make eval BASE_URL="$BASE_URL" EVAL_DIR="$EVAL_DIR" STATE_DIR="$STATE_DIR"
+```
+
+Confirm that the stream checks passed and that `$STATE_DIR/state.json` exists.
+With authorization, send `SIGKILL` to the test engine and relaunch it with the
+same storage. Carry forward the original `BASE_URL`, `EVAL_DIR` and `STATE_DIR`
+across agent shell invocations and run the restart check immediately.
+
+```sh
+make eval-restart BASE_URL="$BASE_URL" EVAL_DIR="$EVAL_DIR" STATE_DIR="$STATE_DIR"
+```
+
+- Check the public HTTPS URL from outside the deployment and check clock skew when
+  measuring latency. The runner creates real rules. After verification, delete only the
+  rules created by your test runs.
+- L1's estimate requires reachability, validation, CRUD and daily checks. L2's estimate
+  requires reachability, validation, CRUD and stream.
+  Validation includes creating a daily RSI rule (V07) and a stream crossing rule (V08).
+  Inspect each run's section results and exit status. A full L1 and L2 score can coexist
+  with failing fundamentals. The runner scores restart separately, and its score covers L1–L3.
+- Check `valid_until` and `valid_note` in `public_cases.json` before comparing live results.
+  Use `public_candles.json` to reproduce fixture expectations in offline tests.
+- Add direct tests for `POST /eval/ticks` with only `Content-Type: application/json`
+  and no credentials. Cover success, actionable `400` errors for malformed JSON,
+  invalid ticks and out-of-order timestamps, whole-batch rollback, event time, crossings,
+  immediate reads and restart. The public runner skips this endpoint. Time recovery
+  independently because the runner waits 30 seconds before creating its new stream rule.
+  The restart check compares alert counts. Verify that pre-restart alert IDs and timestamps
+  survive the restart.
+  Under load record the workload, latency distribution and maximum, queue depth, memory
+  growth, credit use and alert discrepancies.
+
+## Submission
+
+- **12 December 2026, 19:12** — deliver the public HTTPS URL, repository and README covering
+  startup, verified levels, rule lookup, duplicate prevention and credit usage. Keep the
+  service reachable during the day and after submission. **19:45** — live restart demo,
+  no slides. The brief leaves the time zone unspecified.
+- **By 19:12**, separately upload the zipped `ai-transcripts/` folder with tool-prefixed
+  filenames. Preserve every task session, including delegated reviews and work in both
+  checkouts. Export before closing tools that discard history. Remove only secrets and
+  personal messages. Keep the archive outside Git. Confirm the upload location with the
+  organizer since the [transcript instructions](https://github.com/twelvedata/hackathon-backend/blob/a2362a20684c62d310cec9b8fb655de5d6fabbf2/ai-transcripts-export.md)
+  still show a placeholder.
