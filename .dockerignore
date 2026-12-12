@@ -12,3 +12,13 @@
 **/testdata/
 app/engine/repository/repotest/
 app/engine/controller/api/api.gen.go
+!web/embed.go
+!web/package.json
+!web/package-lock.json
+!web/index.html
+!web/vite.config.js
+!web/src/**/*.vue
+!web/src/**/*.js
+!web/src/**/*.css
+!web/src/**/*.svg
+web/src/**/*.test.js

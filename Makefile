@@ -33,6 +33,7 @@ GO_MODULES := tools/contractcheck $(dir $(wildcard go.mod))
 
 .PHONY: help check check-local check-levels check-mod check-contract check-fmt check-generated test integration-test lint
 .PHONY: build run db-up db-down db-status generate check-all check-full eval eval-restart
+.PHONY: web-ci web-build web-test
 .PHONY: image helm-lint helm-template check-helm
 
 help:
@@ -41,17 +42,20 @@ help:
 	@echo 'make db-down        Stop local PostgreSQL and keep its data'
 	@echo 'make run            Run the engine using HTTP_ADDR and DATABASE_URL'
 	@echo 'make build          Build bin/engine'
+	@echo 'make web-ci         Install locked UI dependencies with npm ci (Node 24)'
+	@echo 'make web-build      Build the embedded UI'
+	@echo 'make web-test       Run the UI tests'
 	@echo 'make image          Build twelvedata-hackathon:local for linux/amd64'
 	@echo 'make helm-lint      Lint the Helm chart in strict mode'
 	@echo 'make helm-template  Print local manifests for twelvedata-hackathon in example'
 	@echo 'make generate       Regenerate the Go API bindings'
 	@echo 'make integration-test Run Go tests against isolated PostgreSQL (TEST_DATABASE_URL)'
 	@echo
-	@echo 'make check          Run offline Go, contract and Helm checks'
+	@echo 'make check          Build and test the UI, run Go, contract and Helm checks'
 	@echo 'make check-helm     Lint and test rendered manifests offline (Helm, yq v4, Python 3)'
 	@echo 'make check-local    Run check, PostgreSQL tests and binary restart smoke after db-up'
-	@echo 'make check-levels   Run check-local, then L1-L3 with the organizer runner on local market fakes'
-	@echo 'make check-live-levels  Local engine, live Twelve Data (key via environment or file, optional LIVE_ONLY=daily or stream)'
+	@echo 'make check-levels   Run check-local, then L1-L3 and F01-F03 with the organizer runner on local market fakes'
+	@echo 'make check-live-levels  Local engine, live Twelve Data (key via environment or file, optional LIVE_ONLY=daily, fundamentals or stream)'
 	@echo 'make check-mod      Verify dependencies and require tidy Go module files'
 	@echo 'make check-contract Validate OpenAPI and organizer fixtures (override EVAL_DIR)'
 	@echo 'make check-fmt      Require clean gofmt output'
@@ -66,13 +70,29 @@ help:
 	@echo 'make eval           Run the public suite and save stream state'
 	@echo 'make eval-restart   Check the same engine immediately after a manual restart'
 
-check: check-mod check-contract check-fmt test lint check-helm
+check: web-build web-test check-mod check-contract check-fmt test lint check-helm
 ifneq ($(wildcard go.mod),)
 check: check-generated
 check-mod check-fmt test lint: $(GENERATED_API)
 endif
 
+build: web-build
 build integration-test: $(GENERATED_API)
+
+# Finish writing embedded files before parallel Go checks read them.
+ifneq ($(filter check check-all check-full build web-build,$(MAKECMDGOALS)),)
+check-mod check-fmt test lint: | web-build
+endif
+
+web-ci:
+	cd web && npm ci --include=dev --ignore-scripts --no-audit --no-fund --prefer-offline
+
+web-build: web-ci
+	@set -e; cd web; trap 'touch dist/.gitkeep' EXIT; \
+		npm run build; test -s dist/index.html
+
+web-test: web-ci
+	cd web && npm test
 
 # Restrict the combined check to loopback before any package opens a pool.
 define validate_local
@@ -101,7 +121,7 @@ check-levels: check-local
 .PHONY: check-live-levels
 check-live-levels: export TEST_DATABASE_URL ?= $(LOCAL_DATABASE_URL)
 check-live-levels: export guard = $(validate_local)
-check-live-levels: export LIVE_ONLY ?= validation,crud,daily,stream
+check-live-levels: export LIVE_ONLY ?= validation,crud,daily,fundamentals,stream
 check-live-levels: export CGO_ENABLED = 1
 check-live-levels:
 	@$(clear_credentials); python3 -c "$$guard"
@@ -123,7 +143,7 @@ db-status:
 run: export DATABASE_URL ?= $(LOCAL_DATABASE_URL)
 run: export HTTP_ADDR ?= 127.0.0.1:18080
 run:
-	@$(clear_credentials); $(MAKE) $(GENERATED_API)
+	@$(clear_credentials); $(MAKE) $(GENERATED_API) web-build
 	@set -e; tmp=$$($(clear_credentials); mktemp -d); \
 	trap '$(clear_credentials); rm -f "$$tmp/engine"; rmdir "$$tmp"' EXIT; \
 	($(clear_credentials); go build -o "$$tmp/engine" .); \

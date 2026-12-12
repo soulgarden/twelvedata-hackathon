@@ -24,17 +24,11 @@ func TestLiveLevels(t *testing.T) {
 	if !*liveLevels {
 		t.Skip("run make check-live-levels to use live market data")
 	}
-	only := os.Getenv("LIVE_ONLY")
-	var levels []string
-	switch only {
-	case "validation,crud,daily,stream":
-		levels = []string{"Level 1 (Daily data): pass", "Level 2 (Stream): pass"}
-	case "daily", "stream":
-		// The runner scores L1/L2 only with validation and CRUD.
-		levels = []string{"\n  " + only + " "}
-	default:
-		t.Fatal("LIVE_ONLY must be validation,crud,daily,stream, daily or stream")
+	dir := os.Getenv("EVAL_DIR")
+	if dir == "" {
+		t.Fatal("set EVAL_DIR to the organizer evals directory")
 	}
+	plan := planChecks(t, dir, os.Getenv("LIVE_ONLY"))
 	key := strings.TrimSpace(os.Getenv("TWELVEDATA_API_KEY"))
 	if path := os.Getenv("TWELVEDATA_API_KEY_FILE"); path != "" {
 		if key != "" {
@@ -49,23 +43,20 @@ func TestLiveLevels(t *testing.T) {
 	if key == "" || strings.ContainsAny(key, "\r\n\x00") {
 		t.Fatal("provide a single API key via TWELVEDATA_API_KEY or TWELVEDATA_API_KEY_FILE")
 	}
-	dir := os.Getenv("EVAL_DIR")
-	if dir == "" {
-		t.Fatal("set EVAL_DIR to the organizer evals directory")
-	}
 	dsn := isolatedDatabaseURL(t)
 	env := []string{"DATABASE_URL=" + dsn, "TWELVEDATA_API_KEY=" + key}
 	cmd, addr := startEngineWith(t, 0, "127.0.0.1:0", env, io.Discard)
+	base := "http://" + addr
 	state := filepath.Join(t.TempDir(), "state.json")
-	run := func(timeout time.Duration, want []string, args ...string) {
+	run := func(timeout time.Duration, want checkPlan, args ...string) {
 		t.Helper()
 		// runEvals gives Python a clean environment. Never forward engine logs.
-		out, err := runEvals(t.Context(), timeout, dir, "http://"+addr, args...)
+		out, err := runEvals(t.Context(), timeout, dir, base, args...)
 		t.Logf("organizer %s (%s)\n%s", args[0], exitStatus(err), strings.ReplaceAll(out, key, "[redacted]"))
-		checkRunner(t, out, err, want) // Nonfatal so failed cases still exercise recovery.
+		checkRunner(t, out, err, want, base) // Nonfatal so failed cases still exercise recovery.
 	}
-	run(10*time.Minute, levels, "--only", only, "--save-state", state)
-	if only == "daily" {
+	run(10*time.Minute, plan, "--only", plan.only, "--save-state", state)
+	if !plan.includes("stream") {
 		return
 	}
 	if info, err := os.Stat(state); err != nil || info.Size() == 0 {
@@ -87,7 +78,7 @@ func TestLiveLevels(t *testing.T) {
 	// subscriptions independently while the unmodified runner starts immediately.
 	var observer sync.WaitGroup
 	observer.Go(func() { before.checkRecovery(t, db, killed, relaunched) })
-	run(4*time.Minute, []string{"Level 3 (Restart): pass"}, "--after-restart", state)
+	run(4*time.Minute, restartChecks, "--after-restart", state)
 	observer.Wait()
 
 	after := snapshotLive(t, db)

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"net/http"
@@ -29,7 +30,7 @@ import (
 // TestLevels runs bin/engine against loopback fakes of the Twelve Data REST API
 // and WebSocket, then the organizer's original runner through a SIGKILL restart.
 // Only /time_series 1day adds synthetic prehistory before public_candles.json.
-// All replay inputs and indicator values come from the original fixture.
+// SPY has a synthetic positive earnings surprise. Its ETF metadata must prevent a lookup.
 // Stream prices come only from the fake WebSocket and follow a controlled scenario.
 func TestLevels(t *testing.T) {
 	const (
@@ -39,7 +40,7 @@ func TestLevels(t *testing.T) {
 		restartBudget = 4 * time.Minute
 	)
 	if os.Getenv(levelsEnv) != "1" {
-		t.Skip("run make check-levels to test L1-L3 against local market fakes")
+		t.Skip("run make check-levels to test L1-L3 and F01-F03 against local market fakes")
 	}
 	dsn := isolatedDatabaseURL(t)
 	evalDir, err := filepath.Abs(os.Getenv("EVAL_DIR"))
@@ -86,17 +87,19 @@ func TestLevels(t *testing.T) {
 	checkStreamAlert(t, report, alerts[1], yenRule, yen, yenHigh, high)
 
 	// The original runner, unchanged, against the same engine.
-	only := "validation,crud,daily,stream"
-	levels := []string{"Level 1 (Daily data): pass", "Level 2 (Stream): pass"}
-	if validUntil := fixtureValidUntil(t, evalDir); !time.Now().Before(validUntil) {
-		only, levels = "validation,crud,stream", levels[1:]
-		fmt.Fprintf(report, "daily section NOT run: public fixtures expired at %s, L1 unchecked\n", validUntil.Format(time.RFC3339))
+	plan := planChecks(t, evalDir, allSections)
+	if plan.includes("fundamentals") {
+		fmt.Fprintln(report, "/earnings: AAPL and MSFT from public_candles.json, SPY must skip the synthetic positive surprise (ETF)")
 	}
+	only := plan.only
 	state := filepath.Join(t.TempDir(), "state.json")
 	out, err := runEvals(t.Context(), runnerBudget, evalDir, engine.base, "--only", only, "--save-state", state)
 	t.Logf("organizer run --only %s:\n%s", only, out)
 	fmt.Fprintf(report, "organizer run --only %s (%v):\n%s\n", only, exitStatus(err), runnerSummary(out))
-	checkRunner(t, out, err, levels)
+	checkRunner(t, out, err, plan, engine.base)
+	if plan.includes("fundamentals") {
+		market.checkEarnings(t)
+	}
 	if info, err := os.Stat(state); err != nil || info.Size() == 0 {
 		t.Fatal("the runner saved no stream state")
 	}
@@ -160,7 +163,7 @@ func TestLevels(t *testing.T) {
 	res := <-afterRestart
 	t.Logf("organizer run --after-restart:\n%s", res.out)
 	fmt.Fprintf(report, "organizer run --after-restart (%v):\n%s\n", exitStatus(res.err), runnerSummary(res.out))
-	checkRunner(t, res.out, res.err, []string{"Level 3 (Restart): pass"})
+	checkRunner(t, res.out, res.err, restartChecks, engine.base)
 }
 
 const (
@@ -182,16 +185,183 @@ func runEvals(ctx context.Context, budget time.Duration, dir, base string, args 
 	return string(out), err
 }
 
-func checkRunner(t *testing.T, out string, err error, levels []string) {
-	t.Helper()
-	if err != nil {
-		t.Errorf("organizer runner failed: %v", err)
+const (
+	allSections    = "validation,crud,daily,fundamentals,stream"
+	legacySections = "validation,crud,daily,stream"
+)
+
+type checkPlan struct {
+	only       string
+	want       []string
+	validUntil time.Time
+	f03        fundamentalCase
+}
+
+var restartChecks = checkPlan{want: []string{"Level 3 (Restart): pass"}}
+
+func (p checkPlan) includes(section string) bool {
+	return slices.Contains(strings.Split(p.only, ","), section)
+}
+
+type fundamentalCase struct {
+	ID       string
+	Rule     json.RawMessage
+	Days     int
+	Expected []json.RawMessage
+}
+
+type publicCases struct {
+	ValidUntil   time.Time `json:"valid_until"`
+	ValidNote    string    `json:"valid_note"`
+	Fundamentals []fundamentalCase
+}
+
+// Only the published stock/ETF cases have a later cutoff than crypto and forex.
+func (c publicCases) fundamentalsUntil() time.Time {
+	const note = "crypto and forex windows shift at 00:00 UTC on Dec 13; stock windows on Dec 14"
+	want := map[string][]string{"F01": {"AAPL", "MSFT"}, "F02": {"AAPL"}, "F03": {"SPY"}}
+	if c.ValidNote != note || !c.ValidUntil.Equal(time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)) || len(c.Fundamentals) != len(want) {
+		return c.ValidUntil
 	}
-	for _, level := range levels {
-		if !strings.Contains(out, level) {
-			t.Errorf("organizer runner did not report %q", level)
+	for _, f := range c.Fundamentals {
+		var rule struct{ Symbols []string }
+		symbols, ok := want[f.ID]
+		if !ok || f.Days != 30 || json.Unmarshal(f.Rule, &rule) != nil || !slices.Equal(rule.Symbols, symbols) {
+			return c.ValidUntil
+		}
+		delete(want, f.ID)
+	}
+	return c.ValidUntil.Add(24 * time.Hour)
+}
+
+func planChecks(t *testing.T, dir, only string) checkPlan {
+	t.Helper()
+	var cases publicCases
+	if only != "stream" {
+		cases = readPublicCases(t, dir)
+	}
+	plan, err := selectChecks(only, cases, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.only != only {
+		t.Logf("daily NOT run: fixtures expired at %s, L1 unchecked", cases.ValidUntil.Format(time.RFC3339))
+		if only == allSections && !plan.includes("fundamentals") {
+			t.Logf("fundamentals NOT run: fixtures expired at %s, L6 unchecked", cases.fundamentalsUntil().Format(time.RFC3339))
 		}
 	}
+	return plan
+}
+
+func selectChecks(only string, cases publicCases, now time.Time) (checkPlan, error) {
+	const l2 = "Level 2 (Stream): pass"
+	plan := checkPlan{only: only, validUntil: cases.ValidUntil}
+	switch only {
+	case allSections, legacySections:
+		plan.want = []string{"Level 1 (Daily data): pass", l2}
+		if !now.Before(cases.ValidUntil) {
+			plan = checkPlan{only: "validation,crud,stream", want: []string{l2}}
+			if until := cases.fundamentalsUntil(); only == allSections && now.Before(until) {
+				plan.only = "validation,crud,fundamentals,stream"
+				plan.validUntil = until
+			}
+		}
+	case "stream":
+		return checkPlan{only: only, want: []string{"  stream "}}, nil
+	case "daily":
+		plan.want = []string{"  daily "}
+	case "fundamentals":
+		plan.validUntil = cases.fundamentalsUntil()
+	default:
+		return checkPlan{}, errors.New("LIVE_ONLY must be daily, fundamentals, stream, " + allSections + " or " + legacySections)
+	}
+	if !plan.validUntil.IsZero() && !now.Before(plan.validUntil) {
+		return checkPlan{}, fmt.Errorf("%s unchecked: fixtures expired at %s", only, plan.validUntil.Format(time.RFC3339))
+	}
+	if plan.includes("fundamentals") {
+		for _, f := range cases.Fundamentals {
+			if f.ID == "F03" {
+				plan.f03 = f
+			}
+		}
+	}
+	return plan, nil
+}
+
+func checkRunner(t *testing.T, out string, err error, plan checkPlan, base string) {
+	t.Helper()
+	if plan.includes("fundamentals") {
+		if failure := checkF03(t, base, plan.f03); failure != nil {
+			t.Errorf("F03: %v", failure)
+		} else {
+			t.Log("F03 backtest confirmed HTTP 200 with an empty alerts array")
+		}
+	}
+	if failure := plan.verify(out, err, time.Now()); failure != nil {
+		t.Error(failure)
+	}
+}
+
+// The runner treats missing alerts as empty. Repeat F03 under a separate user
+// on the isolated engine and require the actual backtest response envelope.
+func checkF03(t *testing.T, base string, f fundamentalCase) error {
+	if f.ID != "F03" || len(f.Rule) == 0 || f.Days <= 0 || f.Expected == nil || len(f.Expected) != 0 {
+		return errors.New("missing or invalid empty-result fixture")
+	}
+	u, err := url.Parse(base)
+	if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.Port() == "" || u.User != nil {
+		return errors.New("expected a loopback engine")
+	}
+	client := levelsClient{t: t, base: base, http: http.Client{
+		Timeout:       2 * time.Minute,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}
+	path := "/users/f03-" + strings.ToLower(rand.Text()) + "/rules"
+	var created struct {
+		RuleID string `json:"rule_id"`
+	}
+	if err := client.request("POST", path, string(f.Rule), http.StatusCreated, &created); err != nil {
+		return err
+	}
+	if created.RuleID == "" {
+		return errors.New("missing rule_id")
+	}
+	path += "/" + url.PathEscape(created.RuleID) + "/backtest?days=" + strconv.Itoa(f.Days)
+	var result map[string][]json.RawMessage
+	if err := client.request("GET", path, "", http.StatusOK, &result); err != nil {
+		return err
+	}
+	if len(result) != 1 || result["alerts"] == nil || len(result["alerts"]) != 0 {
+		return errors.New("expected an empty alerts array")
+	}
+	return nil
+}
+
+func (p checkPlan) verify(out string, err error, now time.Time) error {
+	if err != nil {
+		return fmt.Errorf("organizer runner failed: %w", err)
+	}
+	if !p.validUntil.IsZero() && !now.Before(p.validUntil) {
+		return errors.New("fixtures expired during the run, results unverified")
+	}
+	summary := runnerSummary(out)
+	for _, want := range p.want {
+		if !strings.Contains(summary, want) {
+			return fmt.Errorf("organizer summary missing %q", want)
+		}
+	}
+	// The runner scores only L1-L3 and can silently omit an absent section.
+	if p.includes("fundamentals") {
+		if !slices.Contains(strings.Split(summary, "\n"), "  fundamentals 3/3") {
+			return errors.New("organizer summary missing fundamentals 3/3")
+		}
+		for _, id := range []string{"F01", "F02", "F03"} {
+			if !strings.Contains(out, "\n  [PASS] "+id+" ") {
+				return fmt.Errorf("organizer runner did not pass %s", id)
+			}
+		}
+	}
+	return nil
 }
 
 func runnerSummary(out string) string {
@@ -208,11 +378,9 @@ func exitStatus(err error) string {
 	return err.Error()
 }
 
-func fixtureValidUntil(t *testing.T, dir string) time.Time {
+func readPublicCases(t *testing.T, dir string) publicCases {
 	t.Helper()
-	var cases struct {
-		ValidUntil time.Time `json:"valid_until"`
-	}
+	var cases publicCases
 	data, err := os.ReadFile(filepath.Join(dir, "public_cases.json"))
 	if err == nil {
 		err = json.Unmarshal(data, &cases)
@@ -220,7 +388,7 @@ func fixtureValidUntil(t *testing.T, dir string) time.Time {
 	if err != nil || cases.ValidUntil.IsZero() {
 		t.Fatalf("read valid_until from public_cases.json: %v", err)
 	}
-	return cases.ValidUntil
+	return cases
 }
 
 type streamAlert struct {
@@ -283,24 +451,32 @@ type levelsClient struct {
 
 func (c *levelsClient) do(method, path, body string, status int, result any) {
 	c.t.Helper()
+	if err := c.request(method, path, body, status, result); err != nil {
+		c.t.Fatal(err)
+	}
+}
+
+func (c *levelsClient) request(method, path, body string, status int, result any) error {
 	req, err := http.NewRequestWithContext(c.t.Context(), method, c.base+path, strings.NewReader(body))
 	if err != nil {
-		c.t.Fatal(err)
+		return err
 	}
 	if body != "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		c.t.Fatal(err)
+		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != status {
-		c.t.Fatalf("%s %s: got %s, want %d", method, path, resp.Status, status)
+		return fmt.Errorf("%s %s: got %s, want %d", method, path, resp.Status, status)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(result); err != nil {
-		c.t.Fatalf("%s %s: %v", method, path, err)
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
 	}
+	return json.Unmarshal(data, result)
 }
 
 func (c *levelsClient) createRule(user, symbol string, threshold float64) string {
@@ -434,10 +610,12 @@ type fakeEvent struct {
 	at     time.Time
 }
 
-// fakeMarket serves /time_series, /sma and /rsi from the fixture inputs and
+// fakeMarket serves /time_series, /sma, /rsi and /earnings from the fixture inputs and
 // intraday candles and WebSocket prices from one controlled price timeline.
 type fakeMarket struct {
 	candles          map[string][]dailyRow
+	earnings         map[string]json.RawMessage
+	credits          map[int64]int // all REST attempts per UTC minute across restarts
 	restURL, wsURL   string
 	mu               sync.Mutex
 	timeline         map[string][]pricePoint
@@ -450,7 +628,8 @@ type fakeMarket struct {
 func newFakeMarket(t *testing.T, evalDir string) *fakeMarket {
 	t.Helper()
 	var fixture struct {
-		Candles map[string][]dailyRow `json:"candles"`
+		Candles  map[string][]dailyRow      `json:"candles"`
+		Earnings map[string]json.RawMessage `json:"earnings"`
 	}
 	data, err := os.ReadFile(filepath.Join(evalDir, "public_candles.json"))
 	if err == nil {
@@ -459,7 +638,22 @@ func newFakeMarket(t *testing.T, evalDir string) *fakeMarket {
 	if err != nil || len(fixture.Candles) == 0 {
 		t.Fatalf("read public_candles.json: %v", err)
 	}
-	m := &fakeMarket{candles: fixture.Candles, timeline: map[string][]pricePoint{},
+	// The provider can return positive earnings for an ETF. This synthetic
+	// report would trigger F03 if the engine ignored /time_series meta.type.
+	earnings := map[string]json.RawMessage{
+		"SPY": json.RawMessage(`{"earnings":[{"date":"2026-11-02","time":"After Hours","eps_estimate":2,"eps_actual":2.1,"difference":0.1,"surprise_prc":5}]}`),
+	}
+	for _, symbol := range []string{"AAPL", "MSFT"} {
+		raw := fixture.Earnings[symbol]
+		var payload struct {
+			Earnings []json.RawMessage `json:"earnings"`
+		}
+		if json.Unmarshal(raw, &payload) != nil || len(payload.Earnings) == 0 {
+			t.Fatalf("missing /earnings fixture for %s", symbol)
+		}
+		earnings[symbol] = raw
+	}
+	m := &fakeMarket{candles: fixture.Candles, earnings: earnings, credits: map[int64]int{}, timeline: map[string][]pricePoint{},
 		served: map[string]int{}, unserved: map[string]int{}}
 	for symbol, rows := range fixture.Candles {
 		m.timeline[symbol] = []pricePoint{{price: rows[len(rows)-1].Close}}
@@ -528,8 +722,48 @@ func restError(w http.ResponseWriter, code int, message string) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"code": code, "message": message, "status": "error"})
 }
 
+func (m *fakeMarket) checkEarnings(t *testing.T) {
+	t.Helper()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, symbol := range []string{"AAPL", "MSFT"} {
+		if m.served["/earnings "+symbol] == 0 {
+			t.Errorf("no successful /earnings request for %s", symbol)
+		}
+	}
+	if n := m.served["/earnings SPY"]; n != 0 {
+		t.Errorf("unexpected /earnings requests for ETF SPY: %d", n)
+	}
+	for call := range m.served {
+		if strings.HasPrefix(call, "/time_series SPY 1day ") && lookupInstrument("SPY").kind == "ETF" {
+			return
+		}
+	}
+	t.Error("missing daily /time_series for SPY with ETF metadata")
+}
+
 func (m *fakeMarket) serveREST(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
+	m.serveRESTAt(w, r, time.Now())
+}
+
+func (m *fakeMarket) serveRESTAt(w http.ResponseWriter, r *http.Request, now time.Time) {
+	minute := now.Unix() / 60
+	m.mu.Lock()
+	m.credits[minute]++
+	overBudget := m.credits[minute] > 610
+	m.mu.Unlock()
+	w.Header().Set("Api-Credits-Used", "1")
+	if overBudget {
+		m.fault("exceeded 610 REST calls in a UTC minute")
+		restError(w, http.StatusTooManyRequests, "credit limit exceeded")
+		return
+	}
+	q, queryErr := url.ParseQuery(r.URL.RawQuery)
+	if queryErr != nil {
+		m.fault("invalid REST query")
+		restError(w, http.StatusBadRequest, "invalid query")
+		return
+	}
 	key := q.Get("apikey")
 	if key == "" {
 		key = strings.TrimPrefix(r.Header.Get("Authorization"), "apikey ")
@@ -550,7 +784,10 @@ func (m *fakeMarket) serveREST(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(symbol, "EVAL:") {
 		m.fault("REST request for an injected symbol: %s", call)
 	}
-	values, meta, err := m.series(r.URL.Path, q)
+	body, err := m.restResponse(r, q)
+	if err != nil && r.URL.Path == "/earnings" {
+		m.fault("REST %s: %v", call, err)
+	}
 	m.mu.Lock()
 	if err != nil {
 		m.unserved[call+": "+err.Error()]++
@@ -566,8 +803,33 @@ func (m *fakeMarket) serveREST(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Api-Credits-Used", "1")
-	_ = json.NewEncoder(w).Encode(map[string]any{"meta": meta, "values": values, "status": "ok"})
+	_, _ = w.Write(body)
+}
+
+func (m *fakeMarket) restResponse(r *http.Request, q url.Values) ([]byte, error) {
+	if r.URL.Path != "/earnings" {
+		values, meta, err := m.series(r.URL.Path, q)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(map[string]any{"meta": meta, "values": values, "status": "ok"})
+	}
+	if r.Method != http.MethodGet || len(q["symbol"]) != 1 {
+		return nil, errors.New("expected GET /earnings with one symbol")
+	}
+	for name, values := range q {
+		if len(values) != 1 || (name != "symbol" && name != "apikey" && name != "format") {
+			return nil, errors.New("unexpected /earnings query parameter")
+		}
+	}
+	if q.Has("format") && !strings.EqualFold(q.Get("format"), "JSON") {
+		return nil, errors.New("expected JSON format")
+	}
+	body := m.earnings[q.Get("symbol")]
+	if body == nil {
+		return nil, errors.New("symbol has no /earnings fixture")
+	}
+	return body, nil
 }
 
 func (m *fakeMarket) series(path string, q url.Values) ([]map[string]string, map[string]any, error) {

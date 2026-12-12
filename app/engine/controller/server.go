@@ -13,6 +13,7 @@ import (
 
 	"github.com/soulgarden/twelvedata-hackathon/app/engine"
 	"github.com/soulgarden/twelvedata-hackathon/app/engine/controller/api"
+	"github.com/soulgarden/twelvedata-hackathon/web"
 )
 
 const (
@@ -60,6 +61,7 @@ func New(svc Service) http.Handler {
 			fail(c, status, parameterError)
 		},
 	})
+	router.NoRoute(gin.WrapF(web.Serve))
 	return router
 }
 

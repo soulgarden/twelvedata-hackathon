@@ -5,3 +5,6 @@
 /ai-transcripts/
 /app/engine/controller/api/api.gen.go
 /app/engine/controller/api/api.gen.go.tmp.*
+/web/node_modules/
+/web/dist/*
+!/web/dist/.gitkeep
