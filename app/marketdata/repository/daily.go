@@ -18,6 +18,10 @@ var _ engine.DailySource = (*Daily)(nil)
 // indicator values keyed by operand path. The extra oldest candle seeds
 // crossings. Undefined indicator values have no key.
 func (d *Daily) History(ctx context.Context, symbol string, days int, indicators map[string]engine.IndicatorRequest) ([]engine.DailyBar, error) {
+	return d.history(ctx, symbol, days, indicators, false)
+}
+
+func (d *Daily) history(ctx context.Context, symbol string, days int, indicators map[string]engine.IndicatorRequest, live bool) ([]engine.DailyBar, error) {
 	if d.budget == nil || d.apiKey == "" {
 		return nil, reasonError(ErrRejected, "market data client is not configured")
 	}
@@ -39,6 +43,9 @@ func (d *Daily) History(ctx context.Context, symbol string, days int, indicators
 	if err != nil {
 		return nil, err
 	}
+	if live && cal.close == (clock{}) {
+		return nil, d.unknownSession(symbol)
+	}
 	bars, firstDate, err := closedWindow(series.resp, p, cal, d.now())
 	if err != nil {
 		return nil, endpointError(endpointTimeSeries, err)
@@ -56,7 +63,12 @@ func (d *Daily) History(ctx context.Context, symbol string, days int, indicators
 	if !allStable(cal, now, series, results) {
 		return nil, reasonError(ErrUnavailable, "a session closed during the request")
 	}
-	return assemble(bars, p.calls, cal, results, now)
+	out, err := assemble(bars, p.calls, cal, results, now)
+	if live && err == nil && len(bars) > 0 {
+		last := bars[len(bars)-1]
+		d.rememberWindow(symbol, liveWindow{date: last.label, closedAt: cal.closedAt(last.date), until: cal.nextFinal(last.date)})
+	}
+	return out, err
 }
 
 // A short page alone does not establish a short listing history.

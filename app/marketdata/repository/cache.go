@@ -52,13 +52,14 @@ type cache struct {
 	lastSweep   time.Time
 	keyRejected bool // the API key is immutable for this client's lifetime
 	forbidden   map[resource]time.Time
+	live        map[string]liveWindow
 }
 
 func newCache() *cache {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &cache{
 		ctx: ctx, cancel: cancel, entries: map[string]entry{}, flights: map[string]*flight{},
-		forbidden: map[resource]time.Time{},
+		forbidden: map[resource]time.Time{}, live: map[string]liveWindow{},
 	}
 }
 
@@ -145,6 +146,11 @@ func (c *cache) sweep(now time.Time) {
 	for key, e := range c.entries {
 		if now.Sub(e.fetchedAt) >= cacheTTL {
 			delete(c.entries, key)
+		}
+	}
+	for symbol, window := range c.live {
+		if !now.Before(window.until) {
+			delete(c.live, symbol)
 		}
 	}
 	for key, until := range c.forbidden {

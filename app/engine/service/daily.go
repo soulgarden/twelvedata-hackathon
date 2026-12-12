@@ -17,14 +17,26 @@ type dailyStore interface {
 	SaveDaily(ctx context.Context, ruleID, symbol string, checks []engine.DailyCheck) error
 }
 
-func (s *Service) history(ctx context.Context, c *condition, symbol string, days int) ([]engine.DailyBar, error) {
+// Live sources can skip a poll only when the rule's own activation or
+// durable cursor excludes all confirmed closes. Replay always uses History.
+type liveDailySource interface {
+	LiveHistory(ctx context.Context, symbol string, days int, indicators map[string]engine.IndicatorRequest, createdAt time.Time, cursor string) ([]engine.DailyBar, error)
+}
+
+func (s *Service) history(ctx context.Context, c *condition, symbol string, days int, rule *engine.ScheduledRule) ([]engine.DailyBar, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if s.source == nil || c.hasField {
 		return nil, engine.ErrUnavailable
 	}
-	bars, err := s.source.History(ctx, symbol, days, c.indicators)
+	var bars []engine.DailyBar
+	var err error
+	if live, ok := s.source.(liveDailySource); ok && rule != nil {
+		bars, err = live.LiveHistory(ctx, symbol, days, c.indicators, rule.CreatedAt, rule.DailyDates[symbol])
+	} else {
+		bars, err = s.source.History(ctx, symbol, days, c.indicators)
+	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -58,7 +70,7 @@ func (e *expression) matchDaily(bars []engine.DailyBar, i int) (observation, boo
 func (s *Service) replay(ctx context.Context, c *condition, symbols []string, days int) ([]engine.BacktestAlert, error) {
 	alerts := make([]engine.BacktestAlert, 0)
 	for _, symbol := range symbols {
-		bars, err := s.history(ctx, c, symbol, days)
+		bars, err := s.history(ctx, c, symbol, days, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -157,7 +169,7 @@ func (s *Service) catchUp(ctx context.Context, store dailyStore, rule engine.Sch
 	// Bound sessions by elapsed calendar days, including partial days at
 	// both ends. History also supplies the previous session for crossings.
 	days := max(1, int(now.Sub(since)/(24*time.Hour))+2)
-	bars, err := s.history(ctx, c, symbol, days)
+	bars, err := s.history(ctx, c, symbol, days, &rule)
 	if err != nil {
 		return err
 	}
