@@ -83,8 +83,10 @@ replay return `404` for unknown, deleted or other users' IDs. A replay already
 started finishes on its snapshot even after deletion. Keep independent
 state per owner, rule and symbol.
 
-Order activation and deletion against observations for each symbol. An
-injected batch falls wholly before or after a concurrent creation or deletion.
+Order activation and deletion against observations for each symbol. Use
+WebSocket receipt order to determine which rules were active. Preserve work
+received during a rule's lifetime even if it runs after deletion. An injected
+batch falls wholly before or after a concurrent creation or deletion.
 Creation starts armed and emits nothing from history. Process the first
 subsequent tick even if its event time predates the HTTP request.
 
@@ -259,8 +261,9 @@ redeliveries. Equal price and time can still represent distinct ticks.
 
 Journal ordinary ticks and corrections in receipt order per symbol.
 Capture receipt time and order before queueing. Bound the queue and apply
-backpressure. Report lost observations as a gap. Retain all inputs needed
-for pending work through any log rotation. While history loads, buffer
+backpressure. The provider may keep sending. Report lost observations as
+a gap for each affected symbol. Retain all inputs needed for pending work
+through any log rotation. While history loads, buffer
 dependent work and let independent rules proceed. Evaluate each queued
 tick using only history at its position.
 A later correction cannot change that tick's inputs even if the worker has
@@ -271,8 +274,10 @@ Exclude open rows and stop before the earliest buffered ordinary minute.
 If REST had already finalized a minute when its first WebSocket frame
 arrived, handle the frame as a [correction](#websocket-corrections).
 After a disconnect, recover missing closed candles from REST while
-dependent evaluations wait. Replay buffered inputs in order. Repairing
-candles restores indicator history but cannot prove consecutive ticks.
+dependent evaluations wait. If a bar open at disconnect closed during the
+gap, apply its recovered close exactly once. A proven stale REST snapshot
+cannot undo a later correction. Replay buffered inputs in order. Candle
+repair restores indicator history but cannot prove consecutive ticks.
 
 ### Candle changes and crossings
 
@@ -542,16 +547,19 @@ These details still require agreement.
   handling beyond retained history, unresolved repairs, revised candle
   extrema and conflicting revision metadata.
 - **Timing.** Set the future-minute guard, session data sources, polling
-  schedule, conflicting daily row resolution and budget reset clock.
+  schedule, REST finality evidence, daily row conflicts, live crossing
+  pairs after a daily revision and the budget reset clock.
 - **Indicators.** Verify lookback, initialization and first valid values for
   all six stream indicators. Confirm parameter validation, provider metadata
   for arbitrary output keys and order, explicit single-line selectors and
-  comparison tolerance at a zero reference.
+  comparison tolerance at a zero reference. Resolve overflow and undefined
+  outputs in compound conditions.
 - **API.** Set request limits, symbol normalization and snapshot representation
-  for missing operands. Clarify exceptional field keys and numeric overflow.
+  for missing operands. Clarify unknown queries, precision beyond nanoseconds,
+  late commits, indicator extensions and exceptional field keys and numbers.
   If keyed retries are added, define key scope, payload equivalence and expiry.
-- **News.** Specify URL normalization, identity conflicts, marker lifetime
-  and the exact fields to expose as item metadata.
+- **News.** Specify URL normalization, identity conflicts, suspect publication
+  times, marker lifetime and the exact fields to expose as item metadata.
 
 [brief]: https://github.com/twelvedata/hackathon-backend/blob/2e3823144cdefe625be24935c35fd06313dd95b6/README.md
 [checks]: https://github.com/twelvedata/hackathon-backend/blob/2e3823144cdefe625be24935c35fd06313dd95b6/evals/README.md
