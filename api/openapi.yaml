@@ -10,16 +10,29 @@ info:
     **Requests**
 
     Send one JSON object per POST with Content-Type application/json.
-    Duplicate keys at any depth, unknown properties outside indicator
-    parameters, invalid numbers and malformed JSON return 400. Numbers must
-    be finite and representable as doubles. Errors identify the offending
-    field path or tick index when applicable. Oversized bodies return 413
-    and unsupported media types return 415.
+    The current body limit is 4 MiB. Larger bodies return 413 and
+    unsupported media types return 415.
+
+    JSON keys are case-sensitive. Duplicate keys at any depth are compared
+    after decoding JSON escapes and return 400. Malformed JSON, invalid
+    numbers and unknown properties outside indicator parameters also return
+    400. Numbers must be finite and representable as doubles. Errors identify
+    the offending field path or tick index when applicable.
+
+    Extra indicator parameters are for calculations only. Using a different
+    case for a known field or parameter returns 400. The engine controls
+    request settings such as symbol, apikey, dp, format, order, timezone,
+    date, start_date and end_date. Supplying these in an indicator returns 400.
 
     Each POST is independent. Idempotency-Key is unsupported. Repeating a
     create request creates a new rule. Resubmitted ticks are new observations
     subject to the same ordering checks. Creation and deletion take effect
     atomically before or after a tick batch, never partway through it.
+
+    When polling alerts with since, overlap successive reads and deduplicate
+    by alert_id. Concurrent transactions can commit an earlier detection
+    after a later one becomes visible. No fixed overlap guarantees that a
+    client will see every alert.
 
     **Evaluation context**
 
