@@ -7,9 +7,10 @@ info:
     user path scopes all operations to that user. The Twelve Data API key
     stays on the server. Rules, alerts and evaluation state survive restarts.
 
-    This contract includes planned features. The L1–L3 implementation
-    targets daily REST data and price-only streams. Intraday indicator
-    evaluation, stream load targets, fields and news belong to later levels.
+    The implementation targets daily REST data and price-only streams
+    (L1–L3) and daily field operands, including earnings (L6). This contract
+    also describes planned intraday indicators, stream load targets and
+    news alerts (L8). News delivery is unavailable.
 
     **Requests**
 
@@ -167,7 +168,7 @@ paths:
                         op: lt
                         right: {value: 30}
               news:
-                summary: One alert per fresh news item
+                summary: Planned for L8, one alert per fresh news item
                 value:
                   name: Fresh AAPL news
                   symbols: [AAPL]
@@ -332,11 +333,12 @@ paths:
         earlier history only for indicator warm-up and the immediately
         preceding crossing pair. Return only firings within the window.
 
-        Freeze one current field snapshot per symbol for the entire replay,
-        including crossing context. It may include reports published after
-        a candle's date. A confirmed shorter history uses the available
-        closed days. Incomplete or unavailable required data for any symbol
-        fails the entire request with 503.
+        Freeze the current response for each symbol and field endpoint
+        throughout the replay, including the preceding crossing pair.
+        Reports may have been published after the simulated date.
+        A confirmed shorter history uses the available closed days.
+        Incomplete or unavailable required data for any symbol fails the
+        entire request with 503.
       parameters:
         - name: days
           in: query
@@ -622,10 +624,10 @@ components:
         - $ref: '#/components/schemas/NewsCondition'
     NewsCondition:
       description: |
-        Only at the root, for real symbols. Emit one alert per fresh item,
-        rule and symbol across polls and restarts. A dated item qualifies
-        only if published strictly after activation. For undated items the
-        first successful poll establishes a baseline without firing. Alert
+        Planned for L8. Only at the root, for real symbols. Emit one alert
+        per fresh item, rule and symbol across polls and restarts.
+        A dated item qualifies only if published strictly after activation.
+        For undated items the first successful poll sets a silent baseline. Alert
         on unseen undated items in subsequent successful polls.
 
         Identify items by stable provider ID, otherwise canonical URL,
@@ -774,14 +776,28 @@ components:
           not:
             pattern: '\.(0[0-9]+|[-+][0-9]+|\s+)(\.|$)'
           description: |
-            Endpoint identifier followed by a case-sensitive dotted path.
-            Numeric segments are zero-based array indices without signs or
-            leading zeros. For reports, index 0 is the latest report. Invalid
-            syntax returns 400. A valid but missing path, out-of-range index,
-            null or nonnumeric value makes only this comparison false.
-            Accept finite numbers and numeric strings. Values with units or
-            percent signs are nonnumeric. Use current field data at most
-            24 hours old, including for delayed evaluations.
+            Use one financial endpoint identifier followed by a dotted path.
+            Invalid paths, URLs, query parameters in the endpoint and service
+            methods such as api_usage, batch and complex (in any case) return
+            400 before any fetch. Match nonblank keys exactly, including case
+            and spaces. Dots have no escape. Digits alone index arrays only,
+            starting at zero without signs or leading zeros. For reports,
+            index 0 selects the latest report.
+
+            Accept finite double values, including zero, and strings that
+            match JSON number syntax after trimming whitespace. A missing
+            path, out-of-range index, null, overflow or nonnumeric value
+            (including units or percentages) makes only its comparison false.
+            Explicit confirmation of no data has the same effect. A status
+            code alone cannot establish absence. Provider errors, malformed
+            responses and timeouts with no usable snapshot defer the entire
+            live check and fail the whole backtest with 503.
+
+            At evaluation time use a current snapshot up to 24 hours old,
+            inclusive, measured from the last successful fetch. A failed
+            refresh never extends this limit. Live crossings retain the
+            field values observed on the previous closed day. Refreshing
+            a snapshot alone never triggers evaluation.
           example: income_statement.income_statement.1.sales
     AlertValues:
       description: |
