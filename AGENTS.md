@@ -150,7 +150,8 @@ Work in this repository. Keep the organizer's checkout and fixtures unchanged.
 ## Pending research
 
 - Verify indicator formulas, initialization and correction history depth against the
-  provider. No specific RAM or disk depths or local intake journal are approved.
+  provider. Establish queue capacities, batch sizes, checkpoint frequency and RAM
+  and disk history depths from measurements. WebSocket intake is still planned.
 
 ## HTTP contract
 
@@ -197,15 +198,28 @@ exact JSON envelopes. The Engine API is public and requires no authentication.
 - Follow the organizer's Go conventions. Use `app/<domain>/{controller,service,repository,worker}`
   where needed, a thin `main.go`, Cobra run modes, `gin.New()` with explicit middleware,
   `log/slog`, and standard `testing` without testify or mock generators. Prefer the standard library.
+- Use `kin-openapi` in controllers to validate request envelopes against the
+  embedded contract. Use `go-playground/validator/v10` for domain parameters.
+  Keep custom checks for rule semantics and report the offending field path.
+- Define named string constants near their use in production code. Keep transport
+  concerns in controllers, domain logic in services and persistence in repositories.
+  Store SQL in separate `.sql` files in the repository package and embed them with
+  `//go:embed`.
 - Keep operand resolution, comparisons and data sources independently extensible. Adding one
   operator should not require edits across transports, storage and evaluation loops.
   Introduce abstractions only for behavior used today.
 - Run one Go process via `make run` (`go run . serve`). Generate strict Gin handlers
-  and types from OpenAPI 3.0.3 with `oapi-codegen` in `app/engine/controller/api`.
-- Use PostgreSQL with `pgxpool` and an in-memory rule index by symbol. Keep SQL out of
-  condition evaluation. Separate durable intake from processing. Order activation,
-  deletion and ticks per symbol. Share identical calculations, bound queues and
-  history, and apply backpressure without silently dropping ticks.
+  and types from OpenAPI 3.0.3 with `oapi-codegen`. Track `api/openapi.yaml`,
+  `api/oapi-codegen.yaml`, `go.mod` and `go.sum`. Leave the generated
+  `app/engine/controller/api/api.gen.go` ignored and never edit it manually.
+- Use PostgreSQL with `pgxpool`. For WebSocket processing, keep hot state and the
+  symbol index in RAM, with history and checkpoints on disk. Order activation,
+  deletion and ticks per symbol. Share calculations and bound queues.
+- Separate durable WebSocket intake from processing. Benchmark batched PostgreSQL
+  inbox writes first. Only if intake proves to be the bottleneck, replace the inbox
+  with one local segmented journal using group `fsync`. Never dual-write inputs.
+  Rotate safely according to [consumer progress](docs/architecture.md#input-and-recovery).
+  Apply backpressure and report gaps for all affected symbols.
 - Commit alerts, processing cursors and state together in PostgreSQL. Include rearming, previous values,
   timestamps, open candles and indicator state or equivalent replay data for both live and
   `EVAL:` symbols. Recover from durable state after `kill -9`. Restore live subscriptions
@@ -221,8 +235,15 @@ exact JSON envelopes. The Engine API is public and requires no authentication.
 Run all validators through the Makefile from this repository root. Use `make check`
 for aggregate offline validation. The Go checks require empty output from
 `gofmt -l .`, passing `CGO_ENABLED=1 go test -race ./...`, and passing
-`golangci-lint run ./...` with default settings. Tests and lint run in each Go
-module, including the service once its module exists.
+`golangci-lint run ./...` with default settings. Tests and lint run in both Go
+modules. Make targets including `run`, `build`, `test`, `lint` and `check` generate
+bindings as needed. On a fresh clone run `make generate` before direct Go commands.
+
+Start Compose with `make db-up` and run `make check-local` while PostgreSQL is
+running. It builds the engine, runs offline checks and tests PostgreSQL in
+temporary schemas. Its smoke test restarts only its own child process. This
+covers injected ticks and a subset of the organizer checks. Live stream
+recovery still requires the separate public run below.
 
 Set `BASE_URL` to the running test engine URL without credentials, a query or a
 fragment. `EVAL_DIR` defaults to the neighboring organizer checkout's `evals`

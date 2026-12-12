@@ -1,7 +1,7 @@
 # Alert engine architecture
 
 This document describes the target architecture. Record implemented levels
-and their verification results in the project README.
+and their verification results in the [project README](../README.md).
 See the [HTTP contract](../api/openapi.yaml), [evaluation semantics](engine-semantics.md)
 and [test matrix](engine-test-matrix.md) for details.
 
@@ -19,31 +19,38 @@ middleware and `log/slog`. Never log credentials or provider request URLs.
 
 Add packages under `app/<domain>` as needed. Generate strict Gin bindings and
 types from OpenAPI 3.0.3 with `oapi-codegen` in `app/engine/controller/api`.
-Controllers translate HTTP requests and errors. Services own validation,
-evaluation and transaction boundaries. Repositories own SQL. Workers handle
-feeds, scheduling and retries. Keep network calls outside database transactions.
+Make generates ignored Go bindings from the tracked contract and generator
+configuration. On a fresh clone run `make generate` before direct Go commands.
+Controllers check request envelopes with `kin-openapi` and map errors to HTTP.
+Services use `go-playground/validator/v10` for domain parameters and custom
+checks for rule semantics. Repositories embed separate `.sql` files with
+`//go:embed`. Workers handle feeds, scheduling and retries. Keep network
+calls outside database transactions.
 
 Inspect both operands throughout the tree at creation. Index active rules by
 symbol in memory and share identical indicator calculations. Serialize creation
-and deletion with that symbol's input order. A backlog must retain the rule
-membership applicable at each receipt, including work pending at deletion.
+and deletion with that symbol's input order. Receipt determines membership.
+Finish work received before deletion even when processed later. Exclude
+subsequent observations.
 Persist the activation boundaries and rebuild the index on restart.
 
 ## Input and recovery
 
-Separate durable intake from processing and preserve per-symbol order. The
-first storage option to benchmark is a PostgreSQL inbox. Its adoption depends
-on measured throughput and latency and remains open.
+WebSocket intake is planned. Separate durable intake from per-symbol processing.
+Start with batched PostgreSQL inbox writes and measure throughput and latency
+under load. Keep hot state in RAM and history and recovery checkpoints on disk.
 
 1. Capture WebSocket receipt time before queueing. Assign a sequence per symbol.
-   In the proposed benchmark, append observations to the inbox in short
-   batches. Keep evaluation and REST requests off the reader. A committed
+   Append observations to the inbox in batches. Keep evaluation and REST
+   requests off the reader. A committed
    append makes an input recoverable. A socket read alone offers no such guarantee.
 2. Partition work by symbol. Process each symbol in order, allowing different
    symbols to run concurrently. While warming indicators, retain dependent work
    durably in receipt order. Unaffected rules can proceed. Use finalized REST
    candles only through each observation's evaluation position and merge overlaps
-   with the stream once.
+   with the stream once. Only the active connection and subscription generation
+   may admit new events. Ignore stale callbacks after reconnect or resubscription
+   while retaining work already accepted.
 3. Feed WebSocket and injected observations through the same candle, indicator,
    comparison and firing logic. Daily checks and private backtests use the same
    evaluator. Keep previous operand pairs and the whole condition's armed state
@@ -63,6 +70,12 @@ on measured throughput and latency and remains open.
    history, correction boundaries and previous pairs before dependent checks.
    Target stream recovery within 30 seconds. Mark any unproven continuity as
    a gap. REST can repair closed candles, but cannot recover unseen tick order.
+   If a candle open at disconnect closed during the outage, apply its recovered
+   close exactly once before replaying buffered ticks. A stale REST response
+   must never undo a newer correction.
+
+For daily rules, evaluate a confirmed session close without waiting for the
+next daily row. A weekend or holiday can delay that row.
 
 For `POST /eval/ticks`, acquire affected symbols in stable order, validate against
 committed timestamps and process the array in order. Equal timestamps remain
@@ -77,21 +90,25 @@ Bound in-memory queues and batches. Measure queue depth, oldest pending age,
 intake and processing rates, commit latency, disk headroom, gaps, reconnects
 and WebSocket receipt-to-detection latency including queueing. Alert before
 the backlog exhausts disk or latency exceeds the one-second target. Apply
-backpressure at capacity. If the connection cannot keep up, record the gap,
-reconnect and recover what the provider can supply. No finite buffer can
-absorb a sustained deficit. Never silently discard ticks.
+backpressure at capacity. Slowing intake cannot pause the provider. Keep a
+busy symbol or a REST `429` from blocking the shared WebSocket reader.
+If continuity is lost, mark a gap for every affected symbol, including all
+subscriptions on a lost connection when the scope is uncertain. Reconnect
+and recover what the provider can supply. No finite buffer can absorb a
+sustained deficit. Never silently discard ticks.
 
-**Unapproved alternative.** If measurements show PostgreSQL intake is the
-bottleneck, a local segmented append-only journal could replace the inbox.
-Use one durable intake path to avoid independent writes to both stores. Group
-appends for `fsync`, recover only valid records and resume from PostgreSQL
+**Fallback.** Only if measurements identify PostgreSQL intake as the
+bottleneck, replace the inbox with one local segmented append-only journal.
+Never write an input to both stores. Group appends for `fsync` and treat
+them as durable only after it succeeds. Recover valid records from the journal
+and resume from PostgreSQL
 consumer positions committed with state and alerts. Rotate segments and
 delete only those fully covered by every required consumer's contiguous
 watermark. Pending work pins segments. Disk pressure still requires
 backpressure and may force a reconnect. Local disk loss can lose pending
-input. This journal and specific RAM or disk history depths remain proposals.
-Indicator initialization and required correction history still need provider
-comparisons.
+input. Queue sizes, batch sizes, checkpoint frequency and RAM and disk
+history depths remain undecided. No WebSocket intake benchmark has run.
+Indicator initialization and correction history need provider comparisons.
 
 ## Shared provider budget
 
