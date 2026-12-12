@@ -39,7 +39,7 @@ Work in this repository. Keep the organizer's checkout and fixtures unchanged.
 | L2 Stream | Public HTTPS API and real Twelve Data WebSocket prices. Check every tick. Prove crossings, rearming, user isolation and no duplicates on crypto and forex. REST polling and injected ticks alone cannot prove L2. |
 | L3 Restart | Send `SIGKILL` to the test engine and relaunch with the same storage. Rules and alerts survive, no repeats or losses of committed alerts, live stream resumes within 30 seconds. |
 | L4 Indicators | Build candles from ticks for `1min`, `5min`, `1h`. Warm live symbols from `/time_series`. Compute `sma`, `ema`, `rsi`, `macd`, `bbands`, `roc` incrementally. Compare each to the API on identical closed candles within 0.5%. |
-| L5 Stream load | Hundreds of users, thousands of rules, broad symbol coverage. Each tick visits only its symbol's rules. Demonstrate bounded memory, latency under 1 second and zero missing, extra or duplicate alerts. |
+| L5 Stream load | Hundreds of users, thousands of rules, broad symbol coverage. Each tick visits only its symbol's rules. Demonstrate bounded memory, latency strictly under 1 second from WebSocket receipt at the engine before queueing to `detected_at`, and zero missing, extra or duplicate alerts. |
 | L6 Fundamentals | Daily rules resolve arbitrary endpoint paths, array indexes and field-to-field comparisons. Missing data behaves correctly. |
 | L7 Daily load | Hundreds of users and thousands of instruments stay within 610 credits/minute engine-wide. Prices reflect the last trading day, fundamentals are at most one day old. Verify behavior on `429`. |
 | L8 Earnings and news | Support `/earnings` through `field` and fresh news through the same rules API. Document the news condition. Fire once per matching item per rule and symbol across polling and restarts. |
@@ -54,6 +54,9 @@ Work in this repository. Keep the organizer's checkout and fixtures unchanged.
   and current `left > right`. For `crosses_below` require previous `left >= right`
   and current `left < right`. Track both operands even when another branch short-circuits.
   A first observation can satisfy a threshold. A crossing needs a previous observation.
+  On the stream, an indicator crossing a fixed level is true only on the tick that closes
+  the crossing candle. A price filter that matches on a later tick cannot reuse that crossing.
+  Price can cross a held indicator value on any tick.
 - Track the **whole condition** per `(rule_id, symbol)`. Emit once on becoming true.
   Rearm only after false. For `price > 100`, prices `99, 101, 102, 98, 105` fire at
   `101` and `105`, including if the engine restarts after `101` or `98`.
@@ -72,20 +75,44 @@ Work in this repository. Keep the organizer's checkout and fixtures unchanged.
   from live state. The public 30-day window uses US trading days for stocks and ETFs
   and calendar days for crypto and forex.
 - Resolve `field` as endpoint plus path, e.g. `earnings.earnings.0.surprise_prc`.
-  Index arrays from zero. Backtests apply one current snapshot to the whole window,
-  so field values may include information published after the candle date.
-  A missing path in a successful response makes its comparison false. Never substitute zero.
-- A comparison involving an indicator with too few closed candles is false. If fetching
-  required data fails transiently, for example on a timeout or `429`, skip live evaluation
-  and preserve rule state. Report a failed backtest if required inputs are unavailable.
+  Index arrays from zero. Use the current field value even when daily evaluation is delayed.
+  Backtests apply one current snapshot to the whole window, so field values may include
+  information published after the candle date.
+- Confirmed missing data, including an absent field in a successful response or an indicator
+  with too few closed candles, makes only the affected comparison false. Never substitute
+  zero. An `any` can still be true when another comparison is true. While required data
+  loads or after a transient fetch error such as a timeout or `429`, skip the affected live
+  evaluation and preserve rule state. Report a failed backtest if required inputs are unavailable.
 - For news, deduplicate by item, rule and symbol across polling and restarts. Apply item
   uniqueness independently of the whole-condition edge used for ordinary rules.
-- The organizer lets participants choose how to handle a rule that uses intraday indicators
-  alongside a `1day` indicator or `field`. Accept it with documented semantics or return
-  `400` with a reason. Evals omit this mix, but review penalizes crashes and silently
-  incorrect results. Returning `400` with an actionable reason is an open project proposal.
-- Agree on open semantics before implementing them and document decisions in OpenAPI or the
-  README. Missing candle intervals still need a decision.
+
+## Stream processing
+
+- Route real and injected ticks through the same candle, indicator, rule and alert pipeline
+  with one candle and gap policy. When the first tick of the next interval arrives, close
+  the previous candle and update its indicators before evaluating that tick.
+- Warm up real-stream indicators with closed `/time_series` candles before evaluating the
+  first tick. `EVAL:` symbols use normal rules, receive ticks exclusively from `/eval/ticks`,
+  and have no WebSocket subscription or historical warm-up.
+- A WebSocket timestamp identifies the price's minute. Capture receipt time at the engine
+  before queueing and use it as `triggered_at` when the tick fires. Measure L5 latency from
+  that receipt time to `detected_at`.
+- A WebSocket event for an older minute corrects that closed candle's close. Keep the
+  current stream price unchanged by the correction.
+- Injected ticks drive time by their input timestamps. Set `triggered_at` to the exact
+  timestamp of the input tick that fires the rule. Use real WebSocket receipt times for
+  L5 latency evidence.
+
+## Open semantics
+
+- The organizer leaves empty intervals to the team. The project proposal is to skip them
+  for both streams, with no synthetic candles or indicator advancement.
+- For historical WebSocket corrections, retroactive alerts, how far to propagate changes
+  including into `5min` and `1h` candles, and repeated corrections remain open.
+- The organizer allows rules that mix intraday indicators with `1day` indicators or `field`
+  if their semantics are documented. Returning `400` with an actionable reason is an open
+  project proposal. Evals omit the mix, but review penalizes crashes and silently incorrect results.
+- Agree on open semantics before implementing them and document decisions in OpenAPI or the README.
 
 ## HTTP contract
 
@@ -103,9 +130,11 @@ exact JSON envelopes. The Engine API is public and requires no authentication.
 | `GET /users/{user_id}/rules/{rule_id}/backtest?days=30` | Return `alerts` with `symbol`, candle date `triggered_at` as `YYYY-MM-DD`, and `values`. |
 | `POST /eval/ticks` | Accept `{"ticks":[...]}` with `symbol`, `price`, `timestamp`. Return `200 {"accepted":N}` only after commit and immediate read visibility. |
 
-- Live alerts include unique `alert_id`, `rule_id`, `symbol`, `triggered_at` (event time),
-  `detected_at` (detection time) and `values` at firing. Use UTC RFC 3339. Format ordinary
-  alert timestamps with three or six fractional digits when they represent the exact value,
+- Live alerts include unique `alert_id`, `rule_id`, `symbol`, `triggered_at`, `detected_at`
+  and `values` at firing. `detected_at` records when the engine detected the firing. For daily
+  evaluation, `triggered_at` is the candle's time. For stream evaluation, use the rules above.
+  Use UTC RFC 3339. Format ordinary alert timestamps
+  with three or six fractional digits when they represent the exact value,
   for compatibility with the runner on older Python versions. Preserve full input precision
   for ordering and event timestamps. Record any runner parse limitation for higher precision.
 - Return `400` for malformed JSON, empty symbols, missing operands, unknown operators or
@@ -113,15 +142,11 @@ exact JSON envelopes. The Engine API is public and requires no authentication.
   `{"error":"..."}` with an actionable reason. Identify the offending field or tick index.
 - Deploy `POST /eval/ticks` without authentication. The organizer sends only
   `Content-Type: application/json`. Keep the Twelve Data API key server-side.
-- Route injected ticks through the WebSocket processing pipeline. `EVAL:` symbols use normal
-  rules and get their prices exclusively from injected ticks. Skip WebSocket subscriptions and
-  REST warm-up for these symbols. Use event time. When the first tick of the next interval
-  arrives, close the previous candle and update its indicators before evaluating that tick.
-  Set `triggered_at` to the arriving tick's timestamp when it fires a rule.
-- Serialize validation and processing per symbol across concurrent batches. Reject a timestamp
-  earlier than the previous tick with `400`. Process all ticks in order per symbol and commit
-  the whole batch before responding with success. A rejected batch leaves durable and
-  in-memory state unchanged even if its final tick fails and it spans multiple symbols.
+- Serialize validation and processing per symbol across concurrent injected batches. Reject the
+  whole batch with `400` if a timestamp precedes the previous tick for that symbol. Process all
+  ticks in order per symbol and commit the whole batch before responding with success. A rejected
+  batch leaves durable and in-memory state unchanged even if its final tick fails and it spans
+  multiple symbols.
 
 ## Implementation and review
 
@@ -197,13 +222,22 @@ make eval-restart BASE_URL="$BASE_URL" EVAL_DIR="$EVAL_DIR" STATE_DIR="$STATE_DI
   Use `public_candles.json` to reproduce fixture expectations in offline tests.
 - Add direct tests for `POST /eval/ticks` with only `Content-Type: application/json`
   and no credentials. Cover success, actionable `400` errors for malformed JSON,
-  invalid ticks and out-of-order timestamps, whole-batch rollback, event time, crossings,
-  immediate reads and restart. The public runner skips this endpoint. Time recovery
-  independently because the runner waits 30 seconds before creating its new stream rule.
+  invalid ticks and timestamp regressions, whole-batch rollback across symbols, exact
+  triggering input timestamps, immediate reads and restart. The public runner skips this
+  endpoint. Time recovery independently because the runner waits 30 seconds before creating
+  its new stream rule.
   The restart check compares alert counts. Verify that pre-restart alert IDs and timestamps
   survive the restart.
-  Under load record the workload, latency distribution and maximum, queue depth, memory
-  growth, credit use and alert discrepancies.
+- Use controlled stream sequences to verify first-tick live warm-up, no EVAL warm-up,
+  interval closure, cold comparisons under `any`, and the agreed gap policy. Test an
+  indicator crossing with a price filter that matches only on later ticks, and a price
+  crossing a held indicator between candle closes. Use a WebSocket tick with distinct minute
+  and receipt times to check candle assignment and `triggered_at`. Verify that an older minute
+  corrects the closed candle's close while the current price stays unchanged. Test transient
+  data failures and loading for state preservation, and delayed daily evaluation for current fields.
+- Under load record the workload, WebSocket receipt-to-detection distribution and maximum,
+  queue depth, memory growth, credit use and alert discrepancies. Include queueing time in
+  the L5 measurement.
 
 ## Submission
 
