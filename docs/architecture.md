@@ -123,11 +123,20 @@ extra preceding session for crossings. The [daily evaluator](../app/engine/servi
 uses the same `match` and snapshot code as ticks.
 
 - **Live.** `RunDaily` polls at startup and waits a minute between polls.
+  [`LiveHistory`](../app/marketdata/repository/live.go) tracks up to 4096
+  symbol windows. If the rule already covers the latest session or started
+  at or after its close, it skips REST until the next possible close plus
+  the settlement delay. If no new candle appears by then, it retries every
+  minute, including on unconfirmed holidays and during trading halts.
+  If the exchange's closing time is unknown, the engine leaves the live
+  closing price unavailable and retries after 15 minutes without guessing
+  a close time.
   `catchUp` visits closes in date order after the [daily start time](engine-semantics.md#ownership-and-activation).
   [`SaveDaily`](../app/engine/repository/daily.go) rechecks membership and
   the saved date under the symbol lock, then commits the date, flag and
   alerts together. A failed fetch leaves that symbol's date in place.
-- **Backtest.** `replay` starts each symbol's window with a private false
+- **Backtest.** Backtests bypass live polling windows.
+  `replay` starts each symbol's window with a private false
   flag and returns results without writing live state. When the loader detects
   missing required history, the whole request fails with `503`. See
   [session coverage](engine-semantics.md#daily-data-and-replay) for gaps
@@ -157,9 +166,12 @@ Future warm-up and repair requests share the same allowance.
 
 ## L4 and L5 targets
 
-The [brief][levels] sets the targets for indicators and load. Today
-`LiveBatch` evaluates price-only rules and leaves intraday indicator flags
-alone. An injected batch that needs an intraday indicator returns `503`.
+The [brief][levels] sets the targets for indicators and load. Until L4,
+both tick paths skip entire rules containing intraday indicators without
+changing their flags. This alone never causes a batch-wide `503` on
+`/eval/ticks`. Price-only rules still run and ticks are stored. Unavailable
+required data can still cause `503`, and transaction failures roll back
+the injected batch.
 The engine records WebSocket corrections without rebuilding candles.
 
 **L4 indicators.** Buffer real ticks from subscription onward while fetching

@@ -30,8 +30,9 @@ produce two alerts. A restart between committed ticks changes neither result.
 backtests and restart recovery. It also enforces a shared REST budget.
 Intraday indicators (L4), stream load guarantees (L5), field evaluation
 (L6), daily scheduling at scale (L7) and earnings and news (L8) are
-targets. An injected batch that
-requires intraday indicators currently fails with `503`. See
+targets. Until L4, both tick feeds skip any rule containing an intraday
+indicator, even under `any`. Its latch stays unchanged. Other
+price-only rules still run and the ticks are stored. See
 [verification status](../README.md#verification-status) for coverage and limits.
 
 **Sources.** The [brief][brief] includes the organizer's written clarification
@@ -385,9 +386,11 @@ last trading day's price through closures. Live `triggered_at` is the
 actual session close in UTC. Replay uses the trading date, which can fall
 on a different day.
 
-**Backtests.** Replay each symbol's last N closed API candles from oldest
-to newest. Align daily indicator rows and prices by trading date. Exclude
-open candles. The public window uses US trading days for stocks and ETFs
+**Backtests.** `days` defaults to 30. Supply an integer from 1 to 4996
+inclusive or receive `400` with a reason. For each symbol, replay that
+many closed API candles from oldest to newest. Align daily indicator
+rows and prices by trading date. Exclude open candles.
+The public window uses US trading days for stocks and ETFs
 and calendar days for crypto and forex. Derive dates per symbol. Accept a
 proven shorter listing history. A missing row alone proves neither a holiday
 nor a short listing.

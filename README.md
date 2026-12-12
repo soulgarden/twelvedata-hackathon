@@ -6,12 +6,14 @@ Use the [HTTP API](api/openapi.yaml) to create rules for each user, backtest
 daily closes and read alerts. Combine comparisons and crossings with nested
 `all` and `any`. The engine evaluates price rules on WebSocket or injected
 ticks and daily indicators on completed sessions. Price-only rules also
-support daily backtests.
+support daily backtests. Backtests accept integer `days` from 1 to 4996
+(default 30). Invalid values return `400` with a reason.
 
 Rule creation can accept conditions that the engine cannot yet evaluate.
 Intraday indicators, fundamentals (including earnings) and news delivery
-are unavailable. An injected batch that needs an intraday indicator returns
-`503`. See [Verification status](#verification-status) for evidence by level.
+are unavailable. Until L4, `/eval/ticks` skips each entire rule containing
+an intraday indicator, preserves its latch, evaluates price-only rules and
+stores the ticks. See [Verification status](#verification-status) for evidence by level.
 
 ## Run locally
 
@@ -91,25 +93,35 @@ or real feeds and how to check a public deployment.
 
 ## Verification status
 
-On 12 December 2026, the original `run_evals.py` passed validation **8/8**
-and CRUD **5/5** in both local runs on a working tree based on `43473bf`
-with uncommitted L1–L3 changes. Both used local HTTP and PostgreSQL.
-`make check-levels` used loopback REST and WebSocket fakes.
-`make check-live-levels` used real Twelve Data REST and WebSocket feeds.
-The small live run recorded **9 ms median** and **11 ms maximum** detection
-latency. Neither run tested load or public HTTPS.
+On 12 December 2026, both runs of `adc9bc3` passed validation **8/8**
+and CRUD **5/5** on isolated local HTTP and PostgreSQL instances.
+`make check-levels` used fake feeds. The original `run_evals.py` used real
+Twelve Data REST and WebSocket feeds. Detection latency across three live
+alerts was **12 ms median** and **13 ms maximum**. These results predate
+the intraday rule skip and the backtest window limit. Neither run tested
+load or public HTTPS.
 
 | Level | Local evidence and limits |
 | --- | --- |
 | L1 Daily | **13/13** with fixtures and **13/13** with live REST. |
 | L2 Stream | **9/9** with simulated prices and **9/9** with live WebSocket prices. |
-| L3 Restart | **3/3** in each run after `SIGKILL` and recovery on the same storage. The runner waits before testing a new rule, so the exact recovery time remains unverified. |
+| L3 Restart | **3/3** in each run after `SIGKILL` and recovery on the same storage. |
 | L4 Stream indicators | Intraday indicator execution unavailable. |
 | L5 Stream load | Memory and latency under load unverified. |
 | L6 Fundamentals | No field evaluation. |
 | L7 Daily load | Credit controls implemented. Throughput and freshness at scale unverified. |
 | L8 Earnings and news | No earnings or news delivery. |
 | L9 UI | HTTP API only. |
+
+During the live L3 run on `adc9bc3`, an independent observer recorded an
+ETH/USD tick on the restored subscription **1.885 s** after the runner's
+`SIGKILL` and saw it marked as processed in PostgreSQL **1.936 s** after
+the same kill. All 20 rules and three alerts for the test
+user remained unchanged.
+
+An independent calculation over 272 live BTC/USD, ETH/USD and EUR/USD
+ticks matched **21/21** alerts, including a repeat firing after ETH/USD
+rearmed.
 
 ## Next
 
