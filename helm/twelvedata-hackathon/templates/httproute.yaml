@@ -1,0 +1,60 @@
+{{- if .Values.route.enabled }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ .Release.Name }}-engine
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "hackathon.engineSelector" . | nindent 4 }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+spec:
+  hostnames:
+    - {{ .Values.route.hostname | quote }}
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: gateway
+      namespace: gateway-system
+      sectionName: https
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      filters:
+        - type: RequestHeaderModifier
+          requestHeaderModifier:
+            remove:
+              - proxy
+              - forwarded
+              - cf-connecting-ip
+              - true-client-ip
+              - x-client-ip
+              - x-original-forwarded-for
+              - x-original-forwarded-host
+              - x-forwarded-for-proxy-protocol
+            set:
+              - name: x-real-ip
+                value: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"
+              - name: x-forwarded-for
+                value: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"
+              - name: x-forwarded-host
+                value: "%REQ(:AUTHORITY)%"
+              - name: x-forwarded-port
+                value: "443"
+              - name: x-forwarded-proto
+                value: "https"
+              - name: x-forwarded-scheme
+                value: "https"
+              - name: x-scheme
+                value: "https"
+      timeouts:
+        request: "0s"
+        backendRequest: "0s"
+      backendRefs:
+        - group: ""
+          kind: Service
+          name: {{ .Release.Name }}-engine
+          port: 80
+          weight: 1
+{{- end }}

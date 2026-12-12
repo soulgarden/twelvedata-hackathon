@@ -1,0 +1,5 @@
+apiVersion: v2
+name: twelvedata-hackathon
+description: Twelve Data alert engine and its single PostgreSQL instance
+type: application
+version: 0.1.0

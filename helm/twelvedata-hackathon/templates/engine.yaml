@@ -1,0 +1,100 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-engine
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "hackathon.engineSelector" . | nindent 4 }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "hackathon.engineSelector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "hackathon.engineSelector" . | nindent 8 }}
+    spec:
+      {{- include "hackathon.podDefaults" . | nindent 6 }}
+      priorityClassName: {{ .Values.engine.priorityClassName | quote }}
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      # The engine migrates once at startup. Wait for the final TCP server
+      # and an authenticated connection before starting that attempt.
+      initContainers:
+        - name: wait-for-postgres
+          image: {{ .Values.postgres.image | quote }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              until psql -X -w -h {{ .Release.Name }}-postgres -U engine -d engine -c '\conninfo' >/dev/null; do
+                sleep 2
+              done
+          env:
+            - name: PGCONNECT_TIMEOUT
+              value: "3"
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.postgres.existingSecret | quote }}
+                  key: engine-password
+          securityContext:
+            {{- include "hackathon.containerSecurity" . | nindent 12 }}
+            runAsUser: 70
+            runAsGroup: 70
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+      containers:
+        - name: engine
+          image: {{ include "hackathon.engineImage" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/engine"]
+          args: ["serve"]
+          env:
+            - name: HTTP_ADDR
+              value: ":8080"
+            - name: DATABASE_URL
+              value: "postgres://engine@{{ .Release.Name }}-postgres:5432/engine?sslmode=disable"
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.postgres.existingSecret | quote }}
+                  key: engine-password
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          securityContext:
+            {{- include "hackathon.containerSecurity" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.engine.resources | nindent 12 }}
+          startupProbe:
+            tcpSocket:
+              port: 8080
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+            periodSeconds: 3
+            timeoutSeconds: 2
+            failureThreshold: 2
+          livenessProbe:
+            tcpSocket:
+              port: 8080
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6

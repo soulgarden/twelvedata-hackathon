@@ -1,0 +1,39 @@
+image:
+  repository: registry.example.com/alert-engine
+  # Local placeholder. Supply a published tag or a sha256 digest before deployment.
+  tag: twelvedata-hackathon-local
+  # A non-empty digest takes precedence over tag.
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+engine:
+  priorityClassName: example-app
+  resources:
+    requests:
+      cpu: "2"
+      memory: 4Gi
+    limits:
+      cpu: "4"
+      memory: 6Gi
+
+postgres:
+  image: postgres:17-alpine
+  # In the release namespace, with keys postgres-password and engine-password.
+  # The entrypoint initializes credentials only on an empty data volume.
+  existingSecret: twelvedata-hackathon-db
+  storageClassName: example-storage
+  storageSize: 50Gi
+  priorityClassName: example-db
+  resources:
+    requests:
+      cpu: "2"
+      memory: 4Gi
+    limits:
+      cpu: "4"
+      memory: 6Gi
+
+route:
+  enabled: true
+  # Gateway listener, TLS and public DNS are managed separately.
+  hostname: alerts.example.com

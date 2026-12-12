@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-postgres-init
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "hackathon.postgresSelector" . | nindent 4 }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+data:
+  init-engine.sql: |
+    {{- .Files.Get "init-engine.sql" | nindent 4 }}
