@@ -99,7 +99,10 @@ func assemble(bars []bar, calls []*indicatorCall, cal calendar, results []entry,
 	}
 	out := make([]engine.DailyBar, len(bars))
 	for i, b := range bars {
-		out[i] = engine.DailyBar{Date: b.label, ClosedAt: cal.closedAt(b.date), Close: b.close, Values: b.values}
+		out[i] = engine.DailyBar{
+			InstrumentType: b.instrumentType, Date: b.label, ClosedAt: cal.closedAt(b.date),
+			Close: b.close, Values: b.values,
+		}
 	}
 	return out, nil
 }

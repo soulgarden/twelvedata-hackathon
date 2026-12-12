@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/soulgarden/twelvedata-hackathon/app/engine"
@@ -34,14 +36,31 @@ func (s *Service) supportsFields(c *condition) bool {
 	return len(c.fields) == 0 || ok
 }
 
-func (s *Service) loadFields(ctx context.Context, c *condition, symbol string) (map[string]float64, error) {
+const (
+	typeETF          = "ETF"
+	endpointEarnings = "earnings"
+)
+
+func (s *Service) loadFields(ctx context.Context, c *condition, symbol string, bars []engine.DailyBar) (map[string]float64, error) {
 	if len(c.fields) == 0 {
 		return nil, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	values, err := s.source.(fieldSource).Fields(ctx, symbol, c.fields)
+	requests := c.fields
+	// All bars share the series metadata. Corporate earnings do not apply
+	// to ETFs even when the provider returns numbers for the fund.
+	if len(bars) > 0 && strings.EqualFold(bars[len(bars)-1].InstrumentType, typeETF) {
+		requests = maps.Clone(requests)
+		maps.DeleteFunc(requests, func(_ string, r engine.FieldRequest) bool {
+			return strings.EqualFold(r.Endpoint, endpointEarnings)
+		})
+		if len(requests) == 0 {
+			return map[string]float64{}, nil
+		}
+	}
+	values, err := s.source.(fieldSource).Fields(ctx, symbol, requests)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -51,7 +70,7 @@ func (s *Service) loadFields(ctx context.Context, c *condition, symbol string) (
 	// Own one immutable snapshot for this symbol. Even an empty snapshot
 	// replaces all previously observed fields when the cursor advances.
 	fields := make(map[string]float64, len(values))
-	for path := range c.fields {
+	for path := range requests {
 		if value, ok := finiteAt(values, path); ok {
 			fields[path] = value
 		}
@@ -110,8 +129,11 @@ func (s *Service) replay(ctx context.Context, c *condition, symbols []string, da
 		if err != nil {
 			return nil, err
 		}
+		if len(bars) == 0 {
+			continue
+		}
 		// Freeze today's snapshot for the entire window, including context.
-		fields, err := s.loadFields(ctx, c, symbol)
+		fields, err := s.loadFields(ctx, c, symbol, bars)
 		if err != nil {
 			return nil, err
 		}
@@ -189,6 +211,9 @@ func (s *Service) pollDaily(ctx context.Context, store dailyStore, now time.Time
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+			if !isRealSymbol(symbol) {
+				continue
+			}
 			if err := s.catchUp(ctx, store, rule, c, symbol, now); err != nil {
 				failure = err
 			}
@@ -218,7 +243,7 @@ func (s *Service) catchUp(ctx context.Context, store dailyStore, rule engine.Sch
 	if err != nil || window.first == len(window.bars) {
 		return err
 	}
-	fields, err := s.loadFields(ctx, c, symbol)
+	fields, err := s.loadFields(ctx, c, symbol, window.bars)
 	if err != nil {
 		return err
 	}

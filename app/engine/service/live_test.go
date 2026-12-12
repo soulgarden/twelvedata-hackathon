@@ -12,8 +12,8 @@ import (
 	"github.com/soulgarden/twelvedata-hackathon/app/engine"
 )
 
-func TestLiveSymbolsExcludeLegacyEvalVariants(t *testing.T) {
-	rule := engine.Rule{Symbols: []string{"Brk.B", "eval:A", "Eval:A", "eVaL:a", " EVAL:B", "EVAL:a", "eval"}, Condition: []byte(threshold)}
+func TestLiveSymbolsExcludeInvalidStoredSymbols(t *testing.T) {
+	rule := engine.Rule{Symbols: []string{"Brk.B", "AAPL,MSFT", "eval:A", "Eval:A", "eVaL:a", " EVAL:B", "EVAL:a", "eval"}, Condition: []byte(threshold)}
 	got, err := New(nil).LiveSymbols([]engine.ScheduledRule{{Rule: rule}})
 	if err != nil || !slices.Equal(got, []string{"Brk.B", "eval"}) {
 		t.Fatalf("subscriptions %v, error %v", got, err)

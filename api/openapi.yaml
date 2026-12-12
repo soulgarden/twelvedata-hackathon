@@ -526,7 +526,8 @@ components:
     Symbol:
       description: |
         Require a nonblank symbol without leading or trailing whitespace.
-        Preserve real instrument spelling and case. Reserve all case variants
+        A real symbol cannot contain a comma. Supply each instrument as a
+        separate array item. Preserve spelling and case. Reserve all case variants
         of the EVAL: prefix and accept only the exact uppercase prefix for
         injected symbols. Require a nonblank, case-sensitive suffix.
         EVAL:A and EVAL:a receive only injected ticks and have independent state.
@@ -792,6 +793,13 @@ components:
             code alone cannot establish absence. Provider errors, malformed
             responses and timeouts with no usable snapshot defer the entire
             live check and fail the whole backtest with 503.
+
+            The provider can return numeric earnings for ETFs. When
+            /time_series reports meta.type ETF, live checks and backtests
+            treat every field from the earnings endpoint as missing without
+            fetching it. Other endpoints still apply. An any branch can
+            still trigger an alert with null for the missing operand.
+            An unknown instrument type does not suppress earnings.
 
             At evaluation time use a current snapshot up to 24 hours old,
             inclusive, measured from the last successful fetch. A failed

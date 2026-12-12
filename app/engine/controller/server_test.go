@@ -116,8 +116,9 @@ func (s *symbolStore) List(context.Context, string) ([]engine.Rule, error) {
 }
 
 func TestHTTPSymbols(t *testing.T) {
-	h := New(service.New(new(symbolStore)))
-	for _, bad := range []string{" AAPL", "AAPL ", " EVAL:A", "EVAL:A ", "eval:A", "Eval:A", "eVaL:A", "EVAL:A"} {
+	store := new(symbolStore)
+	h := New(service.New(store))
+	for _, bad := range []string{"AAPL,MSFT", " AAPL", "AAPL ", " EVAL:A", "EVAL:A ", "eval:A", "Eval:A", "eVaL:A", "EVAL:A"} {
 		body := strings.Replace(ruleJSON, `"EVAL:A"`, fmt.Sprintf(`"EVAL:A",%q`, bad), 1)
 		if reason := request(t, h, "POST", rules, body, 400); !strings.Contains(reason, "symbols[1]") {
 			t.Errorf("rule %q: %s", bad, reason)
@@ -130,10 +131,16 @@ func TestHTTPSymbols(t *testing.T) {
 			t.Errorf("tick %q: %s", bad, reason)
 		}
 	}
-	const symbols = `["EVAL:A","EVAL:a","Brk.B","brk.b"]`
+	const symbols = `["EVAL:A","EVAL:a","EVAL:A,B","Brk.B","brk.b","BTC/USD","AAPL:NASDAQ","MSFT"]`
 	request(t, h, "POST", rules, strings.Replace(ruleJSON, `["EVAL:A"]`, symbols, 1), 201)
 	if got := request(t, h, "GET", rules, "", 200); !strings.Contains(got, `"symbols":`+symbols) {
 		t.Fatalf("changed symbols: %s", got)
+	}
+
+	// Simulate a rule saved before real symbols excluded batch separators.
+	store.rule.Symbols = []string{"BTC/USD", "AAPL,MSFT"}
+	if reason := request(t, h, "GET", backtest, "", 400); !strings.Contains(reason, "symbols[1]") {
+		t.Errorf("stored batch symbol: %s", reason)
 	}
 }
 

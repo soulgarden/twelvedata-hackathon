@@ -340,6 +340,30 @@ func TestDailyUndefinedOperands(t *testing.T) {
 	}
 }
 
+func TestStoredBatchSymbolNeverReachesHistory(t *testing.T) {
+	const batch = "AAPL,MSFT"
+	stored := replayRule(daily, "BTC/USD", batch)
+	store := &scheduledStore{
+		Store: stored,
+		rules: []engine.ScheduledRule{{Rule: stored.rule}},
+		saved: make(map[string][]engine.DailyCheck),
+	}
+	bars := sessions(101)
+	var calls []string
+	svc := NewWithDaily(store, historyFunc(func(_ context.Context, symbol string, _ int, _ map[string]engine.IndicatorRequest) ([]engine.DailyBar, error) {
+		calls = append(calls, symbol)
+		return bars, nil
+	}))
+	_, err := svc.Backtest(t.Context(), "u", "r", 1)
+	assertInvalid(t, err, "symbols[1]")
+	if len(calls) != 0 {
+		t.Fatalf("backtest fetched history before validating all symbols: %v", calls)
+	}
+	if err := svc.pollDaily(t.Context(), store, bars[0].ClosedAt); err != nil || !reflect.DeepEqual(calls, []string{"BTC/USD"}) {
+		t.Fatalf("daily history calls %v, error %v", calls, err)
+	}
+}
+
 func TestDailyPollIsolatesLegacyAndSourceFailures(t *testing.T) {
 	raw := `{"any":[` + threshold + `,` + daily + `]}`
 	legacy := indicator(`"name":"retired_method","interval":"1day"`)

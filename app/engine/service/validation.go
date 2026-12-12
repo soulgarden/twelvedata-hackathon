@@ -19,7 +19,7 @@ const (
 	keySymbols         = "symbols"
 	reasonSymbols      = "symbols: supply at least one symbol"
 	reasonDuplicate    = "symbols[%d]: duplicate of symbols[%d]"
-	reasonSymbol       = "%s: supply a nonblank symbol without surrounding whitespace and use exactly EVAL: with a nonblank suffix for injected symbols"
+	reasonSymbol       = "%s: supply a nonblank symbol without surrounding whitespace. Real symbols cannot contain commas. Injected symbols require the exact EVAL: prefix and a nonblank suffix"
 	finiteTag          = "finiteNumber"
 	wholeTag           = "wholeNumber"
 	atMostOneTag       = "atMostOne"

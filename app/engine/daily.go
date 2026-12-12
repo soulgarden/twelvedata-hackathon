@@ -16,10 +16,11 @@ type IndicatorRequest struct {
 }
 
 type DailyBar struct {
-	Date     string
-	ClosedAt time.Time
-	Close    float64
-	Values   map[string]float64
+	InstrumentType string // /time_series meta.type, empty if unknown
+	Date           string
+	ClosedAt       time.Time
+	Close          float64
+	Values         map[string]float64
 }
 
 type DailyCheck struct {

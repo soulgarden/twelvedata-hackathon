@@ -24,6 +24,7 @@ func NewWithDaily(store engine.Store, source engine.DailySource) *Service {
 
 const (
 	evalPrefix           = "EVAL:"
+	batchSeparator       = ","
 	operationDailyNews   = "daily and news rules"
 	operationBacktest    = "backtests"
 	invalidFormat        = "%w: %s"
@@ -54,9 +55,10 @@ func (s *Service) Create(ctx context.Context, userID string, rule engine.Rule) (
 	return s.store.Create(ctx, userID, rule)
 }
 
-// Stored rules can predate validation of the reserved prefix.
+// Stored rules can predate symbol validation. The provider treats commas
+// as batch separators even within a single symbol parameter.
 func isRealSymbol(symbol string) bool {
-	return symbol != "" && strings.TrimSpace(symbol) == symbol &&
+	return symbol != "" && strings.TrimSpace(symbol) == symbol && !strings.Contains(symbol, batchSeparator) &&
 		(len(symbol) < len(evalPrefix) || !strings.EqualFold(symbol[:len(evalPrefix)], evalPrefix))
 }
 

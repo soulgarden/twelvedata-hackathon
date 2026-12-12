@@ -41,9 +41,10 @@ type row struct {
 
 type bar struct {
 	row
-	ordinal int // includes closed history before the crossing predecessor
-	close   float64
-	values  map[string]float64
+	instrumentType string
+	ordinal        int // includes closed history before the crossing predecessor
+	close          float64
+	values         map[string]float64
 }
 
 // checkMeta rejects responses for another instrument or interval.
@@ -159,7 +160,10 @@ func closedWindow(resp *response, p plan, cal calendar, now time.Time) ([]bar, s
 			return nil, "", reasonError(ErrInconsistent, "candle without a close")
 		}
 		if i >= start {
-			bars = append(bars, bar{row: r, ordinal: i + 1, close: price, values: map[string]float64{}})
+			bars = append(bars, bar{
+				row: r, instrumentType: resp.Meta.Type, ordinal: i + 1,
+				close: price, values: map[string]float64{},
+			})
 		}
 	}
 	return bars, firstDate, nil
