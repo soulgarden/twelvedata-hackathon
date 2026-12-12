@@ -41,6 +41,7 @@ const (
 	paramOutputSize = "outputsize"
 	paramFormat     = "format"
 	paramOrder      = "order"
+	querySeparator  = "?"
 
 	intervalDaily = "1day"
 	formatJSON    = "JSON"
@@ -73,15 +74,19 @@ var reservedParams = map[string]struct{}{
 	"include_ohlc": {}, "name": {}, "output": {},
 }
 
-// request is one provider call. Its key identifies cached responses.
+// request is one provider call. Its key is the relative HTTP target.
 type request struct {
 	endpoint string
 	query    url.Values
-	size     int
+	key      string
 }
 
-func (r request) key() string {
-	return r.endpoint + "?" + r.query.Encode()
+// withKey snapshots the completed query. Treat it as read-only from here on.
+func (r request) withKey() request {
+	if r.key == "" {
+		r.key = r.endpoint + querySeparator + r.query.Encode()
+	}
+	return r
 }
 
 // indicatorCall merges operands that differ only in the selected line.
@@ -122,7 +127,7 @@ func newPlan(symbol string, days int, indicators map[string]engine.IndicatorRequ
 			required = max(required, days+line.first)
 		}
 	}
-	series := newRequest(endpointTimeSeries, symbol, min(required+openRowMargin, maxOutputSize))
+	series := newRequest(endpointTimeSeries, symbol, min(required+openRowMargin, maxOutputSize)).withKey()
 	return plan{days: days, required: required, series: series, calls: calls}, nil
 }
 
@@ -145,7 +150,7 @@ func newRequest(endpoint, symbol string, size int) request {
 	query.Set(paramOutputSize, strconv.Itoa(size))
 	query.Set(paramFormat, formatJSON)
 	query.Set(paramOrder, orderDesc)
-	return request{endpoint: endpoint, query: query, size: size}
+	return request{endpoint: endpoint, query: query}
 }
 
 func groupIndicators(symbol string, size int, indicators map[string]engine.IndicatorRequest) ([]*indicatorCall, error) {
@@ -161,10 +166,10 @@ func groupIndicators(symbol string, size int, indicators map[string]engine.Indic
 		if err != nil {
 			return nil, err
 		}
-		call, ok := byKey[req.key()]
+		call, ok := byKey[req.key]
 		if !ok {
 			call = &indicatorCall{request: req, lines: map[string]indicatorLine{}}
-			byKey[req.key()] = call
+			byKey[req.key] = call
 			calls = append(calls, call)
 		}
 		name := indicators[path].Output
@@ -224,7 +229,7 @@ func indicatorRequest(path, symbol string, size int, in engine.IndicatorRequest)
 			return request{}, reasonError(ErrInvalidRequest, path+"."+name+": "+err.Error())
 		}
 	}
-	return req, nil
+	return req.withKey(), nil
 }
 
 func addParam(query url.Values, name string, value any) error {

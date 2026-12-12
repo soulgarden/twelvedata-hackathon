@@ -157,6 +157,59 @@ func TestHistoryMergesLinesAndMapsParams(t *testing.T) {
 	checkQuery(t, f.provider, "bbands", map[string]string{"sd": "2.5", "ma_type": "EMA", "time_period": "20"})
 }
 
+func TestIndicatorRequestKey(t *testing.T) {
+	build := func(size int, params map[string]any) request {
+		t.Helper()
+		req, err := indicatorRequest(pathLeft, "BTC/USD", size, engine.IndicatorRequest{
+			Name: "bbands", Output: "upper_band", Params: params,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return req
+	}
+	params := map[string]any{"time_period": 20, "ma_type": "SMA"}
+	req := build(7, params)
+	const want = "bbands?format=JSON&interval=1day&ma_type=SMA&order=desc&outputsize=7&symbol=BTC%2FUSD&time_period=20"
+	if req.key != want {
+		t.Fatalf("key = %q, want %q", req.key, want)
+	}
+	reordered := build(7, map[string]any{"ma_type": "SMA", "time_period": 20})
+	if reordered.key != req.key {
+		t.Errorf("parameter order changed key to %q", reordered.key)
+	}
+	for _, other := range []request{
+		build(8, params),
+		build(7, map[string]any{"time_period": 21, "ma_type": "SMA"}),
+	} {
+		if other.key == req.key || other.resource() != req.resource() {
+			t.Errorf("expected distinct keys for the same resource: %q, %q", req.key, other.key)
+		}
+	}
+}
+
+func TestRequestKeyMatchesHTTP(t *testing.T) {
+	req, err := indicatorRequest(pathLeft, "EUR/USD", 7, rsiRequest()[pathLeft])
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.RequestURI != "/"+req.key {
+			t.Errorf("request URI = %q, want /%s", r.RequestURI, req.key)
+		}
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer server.Close()
+	d := NewDaily(server.URL+"/", testKey, server.Client(), &fakeBudget{})
+	defer d.Close()
+	if _, err := d.load(t.Context(), req, func(time.Time) bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := d.cache.entries[req.key]; !ok {
+		t.Errorf("response missing under %q", req.key)
+	}
+}
+
 func TestHistoryRejectsUnsafeRequests(t *testing.T) {
 	cases := map[string]engine.IndicatorRequest{
 		"reserved apikey":     {Name: "rsi", Output: "rsi", Params: map[string]any{"apikey": "x"}},
@@ -546,6 +599,44 @@ func TestHistoryCoalescesConcurrentCalls(t *testing.T) {
 	if f.provider.hit("time_series") != 1 || f.provider.hit("rsi") != 1 {
 		t.Fatalf("calls = %d/%d, want 1/1", f.provider.hit("time_series"), f.provider.hit("rsi"))
 	}
+	if takes, _ := f.budget.counts(); takes != 2 {
+		t.Fatalf("credits = %d, want one per shared request", takes)
+	}
+}
+
+func TestHistorySharesFailureThenRetries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Hold the first flight at credit reservation until both callers join.
+		budget := &fakeBudget{waits: []time.Duration{time.Second}}
+		transport := pollTransport{"/time_series": "malformed"}
+		d := NewDaily("https://fake.invalid", testKey, &http.Client{Transport: transport}, budget)
+		defer d.Close()
+		now := mustTime(t, "2026-12-11T21:20:00Z")
+		d.now = func() time.Time { return now }
+		errs := make(chan error, 2)
+		for range 2 {
+			go func() {
+				_, err := d.History(t.Context(), "AAPL", 3, nil)
+				errs <- err
+			}()
+		}
+		synctest.Wait()
+		if takes, _ := budget.counts(); takes != 1 {
+			t.Fatalf("reservations while waiting = %d, want 1", takes)
+		}
+		for range 2 {
+			if err := <-errs; !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("shared error = %v", err)
+			}
+		}
+		transport["/time_series"] = seriesBody(t, stockMeta, aaplRows)
+		if _, err := d.History(t.Context(), "AAPL", 3, nil); err != nil {
+			t.Fatal(err)
+		}
+		if takes, _ := budget.counts(); takes != 3 {
+			t.Fatalf("reservations = %d, want one wait and two grants", takes)
+		}
+	})
 }
 
 func waitForHit(t *testing.T, p *provider, endpoint string) {

@@ -76,6 +76,8 @@ func (d *Daily) Close() {
 
 // load returns a response for req whose start time satisfies valid.
 func (d *Daily) load(ctx context.Context, req request, valid func(time.Time) bool) (entry, error) {
+	// Requests outside a plan, such as earliest_timestamp, arrive without a key.
+	req = req.withKey()
 	for range maxLoadAttempts {
 		cached, f, err := d.lookup(req, valid)
 		if f == nil {
@@ -98,7 +100,6 @@ func (d *Daily) load(ctx context.Context, req request, valid func(time.Time) boo
 
 // lookup returns a usable cached entry, or a flight to wait for.
 func (d *Daily) lookup(req request, valid func(time.Time) bool) (entry, *flight, error) {
-	key := req.key()
 	c := d.cache
 	now := d.now()
 	c.mu.Lock()
@@ -106,17 +107,17 @@ func (d *Daily) lookup(req request, valid func(time.Time) bool) (entry, *flight,
 	if err := c.ctx.Err(); err != nil {
 		return entry{}, nil, err
 	}
-	if e, ok := c.entries[key]; ok {
+	if e, ok := c.entries[req.key]; ok {
 		if now.Sub(e.fetchedAt) < cacheTTL && valid(e.fetchedAt) {
 			return e, nil, nil
 		}
-		delete(c.entries, key)
+		delete(c.entries, req.key)
 	}
-	if f, ok := c.flights[key]; ok {
+	if f, ok := c.flights[req.key]; ok {
 		return entry{}, f, nil
 	}
 	f := &flight{done: make(chan struct{})}
-	c.flights[key] = f
+	c.flights[req.key] = f
 	c.workers.Go(func() { d.run(req, f) })
 	return entry{}, f, nil
 }
@@ -128,9 +129,9 @@ func (d *Daily) run(req request, f *flight) {
 	f.resp, f.fetchedAt, f.err = d.fetch(ctx, req)
 	c := d.cache
 	c.mu.Lock()
-	delete(c.flights, req.key())
+	delete(c.flights, req.key)
 	if f.err == nil {
-		c.entries[req.key()] = f.entry
+		c.entries[req.key] = f.entry
 	}
 	c.sweep(d.now())
 	c.mu.Unlock()

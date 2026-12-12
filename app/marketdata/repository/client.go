@@ -13,6 +13,7 @@ import (
 const (
 	defaultBaseURL = "https://api.twelvedata.com"
 	defaultTimeout = 30 * time.Second
+	pathSeparator  = "/"
 
 	headerAuthorization = "Authorization"
 	headerAccept        = "Accept"
@@ -56,7 +57,7 @@ func NewDaily(baseURL, apiKey string, client *http.Client, budget Budget) *Daily
 	}
 	own.CheckRedirect = refuseRedirect
 	return &Daily{
-		baseURL: strings.TrimRight(baseURL, "/"),
+		baseURL: strings.TrimRight(baseURL, pathSeparator),
 		apiKey:  apiKey,
 		client:  &own,
 		budget:  budget,
@@ -134,7 +135,7 @@ func sleep(ctx context.Context, wait time.Duration) error {
 }
 
 func (d *Daily) do(ctx context.Context, req request) (int, []byte, error) {
-	target := d.baseURL + "/" + req.endpoint + "?" + req.query.Encode()
+	target := d.baseURL + pathSeparator + req.key
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return 0, nil, reasonError(ErrInvalidRequest, "cannot build the provider request")
