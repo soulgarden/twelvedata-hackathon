@@ -7,7 +7,15 @@ info:
     user path scopes all operations to that user. The Twelve Data API key
     stays on the server. Rules, alerts and evaluation state survive restarts.
 
+    This contract includes planned features. The L1–L3 implementation
+    targets daily REST data and price-only streams. Intraday indicator
+    evaluation, stream load targets, fields and news belong to later levels.
+
     **Requests**
+
+    Only GET alerts accepts since and only GET backtest accepts days.
+    All other operations accept no query parameters. Unknown parameters
+    return 400 even alongside a valid parameter.
 
     Send one JSON object per POST with Content-Type application/json.
     The current body limit is 4 MiB. Larger bodies return 413 and
@@ -25,24 +33,24 @@ info:
 
     JSON keys are case-sensitive. Duplicate keys at any depth are compared
     after decoding JSON escapes and return 400. Malformed JSON, invalid
-    numbers and unknown properties outside indicator parameters also return
-    400. Numbers must be finite and representable as doubles. Errors identify
-    the offending field path or tick index when applicable.
+    numbers and unknown properties return 400. Numbers must be finite and
+    representable as doubles. Errors identify the offending field path or
+    tick index when applicable.
 
-    Extra indicator parameters are for calculations only. Using a different
-    case for a known field or parameter returns 400. The engine controls
-    request settings such as symbol, apikey, dp, format, order, timezone,
-    date, start_date and end_date. Supplying these in an indicator returns 400.
+    Indicator parameters are case-sensitive. Only the selected method's
+    calculation parameters may accompany name, interval and output. The
+    engine supplies request controls such as symbol, apikey, dp, format,
+    order, outputsize, timezone, date, start_date and end_date. Supplying
+    any of these in an indicator returns 400.
 
     Each POST is independent. Idempotency-Key is unsupported. Repeating a
     create request creates a new rule. Resubmitted ticks are new observations
     subject to the same ordering checks. Creation and deletion take effect
     atomically before or after a tick batch, never partway through it.
 
-    When polling alerts with since, overlap successive reads and deduplicate
-    by alert_id. Concurrent transactions can commit an earlier detection
-    after a later one becomes visible. No fixed overlap guarantees that a
-    client will see every alert.
+    For WebSocket events, use the rules active when the frame was read.
+    Deletion stops future observations. Work received before deletion can
+    still produce alerts.
 
     **Evaluation context**
 
@@ -67,19 +75,24 @@ info:
     updates its indicators before evaluating that tick. Never synthesize
     ticks, prices or candles. Wall time alone cannot advance this process.
 
-    A WebSocket timestamp identifies the provider minute. A minute strictly
-    earlier than the greatest minute accepted for that symbol corrects the
-    minute's close. A tick for a minute already finalized from REST is also
-    a correction, even on first receipt. Use provider revisions when available
-    to order repeated corrections, otherwise use arrival order.
+    Quarantine a WebSocket frame if its provider minute starts more than
+    60 seconds after receipt. Warn and count each quarantine without
+    advancing the accepted minute or evaluation state. Exactly 60 seconds
+    passes this check. Injected ticks are exempt.
 
-    Merge closed REST history and WebSocket observations in chronological
-    order without double counting. Recover missing closed candles from REST
-    where possible. Each evaluation sees only history available at its
-    position in the symbol's event sequence, even during catch-up. REST
-    candles alone cannot establish continuity between ticks.
+    A valid WebSocket price is a correction if and only if its provider
+    minute precedes the greatest accepted WebSocket minute for that symbol.
+    With no such minute, or on equality, process an ordinary tick. Neither
+    REST nor wall time advances this boundary. Restore it on restart.
+    The boundary alone cannot prove tick continuity.
+    Use provider revisions when available to order repeated corrections,
+    otherwise use arrival order.
 
-    Before subsequent evaluations, recompute affected candles (including
+    Use REST for warm-up and repair. At each evaluation position exclude
+    current and future candles, and apply each finalized close only once.
+    A delayed REST snapshot cannot undo a newer WebSocket correction.
+
+    Before dependent evaluations, recompute affected candles (including
     5min and 1h), indicators and previous crossing pairs from corrected
     history. Corrections preserve current price, root armed state and prior
     alerts with their original values. They never evaluate a rule, rearm it
@@ -168,7 +181,7 @@ paths:
                 $ref: '#/components/schemas/RuleCreated'
               example: {rule_id: r1}
         '400':
-          description: Malformed JSON or invalid rule
+          description: Malformed JSON, invalid rule or unexpected query parameter
           content:
             application/json:
               schema:
@@ -177,6 +190,12 @@ paths:
                 unsupportedInterval:
                   value:
                     error: 'condition.all[1].left.indicator.interval: expected 1min, 5min, 1h or 1day, got 13min'
+                unknownMethod:
+                  value:
+                    error: 'condition.left.indicator.name: unknown indicator "rsii"'
+                unknownParameter:
+                  value:
+                    error: 'condition.right.indicator.period: unsupported parameter for sma'
                 unknownOutput:
                   value:
                     error: 'condition.left.indicator.output: unknown MACD output signal. Use macd, macd_signal or macd_hist.'
@@ -213,6 +232,8 @@ paths:
                       left: {price: {}}
                       op: crosses_above
                       right: {value: 1.085}
+        '400':
+          $ref: '#/components/responses/UnexpectedQuery'
         '500':
           $ref: '#/components/responses/InternalError'
         '503':
@@ -232,6 +253,8 @@ paths:
       responses:
         '204':
           description: Rule deleted
+        '400':
+          $ref: '#/components/responses/UnexpectedQuery'
         '404':
           $ref: '#/components/responses/RuleNotFound'
         '500':
@@ -252,6 +275,11 @@ paths:
             Include detections at or after this timestamp, even if the
             triggering event occurred earlier. Omit since for all alerts.
             A repeated, blank or malformed since returns 400.
+
+            For each user, subtract 30 seconds from the greatest server
+            detected_at seen so far and pass that instant as since. Deduplicate
+            by alert_id. Periodically reconcile all alerts by omitting since.
+            Clock changes and delayed commits can exceed the overlap.
           schema:
             $ref: '#/components/schemas/Timestamp'
           example: '2026-12-12T15:00:00Z'
@@ -273,7 +301,7 @@ paths:
                     detected_at: '2026-12-12T15:04:10.012Z'
                     values: {condition.left: 1.0852, condition.right: 1.085}
         '400':
-          description: Invalid detection time filter
+          description: Invalid detection time filter or unexpected query parameter
           content:
             application/json:
               schema:
@@ -333,7 +361,7 @@ paths:
                     triggered_at: '2026-11-11'
                     values: {'condition.all[0].left': 355.63, 'condition.all[0].right': 355}
         '400':
-          description: Invalid days, intraday or news condition, or an EVAL symbol
+          description: Invalid query parameters, intraday or news condition, or an EVAL symbol
           content:
             application/json:
               schema:
@@ -397,7 +425,7 @@ paths:
                 $ref: '#/components/schemas/TicksAccepted'
               example: {accepted: 2}
         '400':
-          description: Malformed JSON, invalid tick or timestamp regression, with an actionable reason.
+          description: Malformed JSON, invalid tick, timestamp regression or unexpected query parameter.
           content:
             application/json:
               schema:
@@ -430,6 +458,13 @@ components:
       schema:
         $ref: '#/components/schemas/RuleID'
   responses:
+    UnexpectedQuery:
+      description: This operation accepts no query parameters
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+          example: {error: 'query: this operation accepts no query parameters'}
     BodyTooLarge:
       description: Request body exceeds the server's size limit
       content:
@@ -481,8 +516,11 @@ components:
       example: r1
     Symbol:
       description: |
-        Nonblank symbol. The EVAL: prefix requires a nonblank suffix and
-        designates a symbol that receives only injected ticks.
+        Require a nonblank symbol without leading or trailing whitespace.
+        Preserve real instrument spelling and case. Reserve all case variants
+        of the EVAL: prefix and accept only the exact uppercase prefix for
+        injected symbols. Require a nonblank, case-sensitive suffix.
+        EVAL:A and EVAL:a receive only injected ticks and have independent state.
       type: string
       minLength: 1
       pattern: '\S'
@@ -491,6 +529,7 @@ components:
         pattern: '^EVAL:\s*$'
       example: EUR/USD
     Symbols:
+      description: Reject exact duplicates. Compare symbols case-sensitively.
       type: array
       uniqueItems: true
       minItems: 1
@@ -563,12 +602,12 @@ components:
         on a true first threshold observation. Rearm only after false, even
         across a restart. News uses item identity instead.
 
-        Confirmed missing data or too few closed candles for an indicator
-        make only the affected comparison false. Another child can still
-        satisfy any. If required data is still loading or a fetch fails
-        temporarily, skip the affected live evaluation and preserve rule
-        state even under any. Never substitute zero or a nonfinite value
-        for missing or undefined data.
+        A confirmed missing, unready, undefined or unrepresentable operand
+        makes only its comparison false and invalidates its previous pair.
+        Another branch can still satisfy any. A genuine zero is valid.
+        A pending or failed required fetch blocks the entire evaluation
+        for this rule and symbol, even under any. Preserve live state and
+        fail the whole backtest with 503 if required data stays unavailable.
       oneOf:
         - $ref: '#/components/schemas/AllCondition'
         - $ref: '#/components/schemas/AnyCondition'
@@ -679,16 +718,20 @@ components:
           $ref: '#/components/schemas/Indicator'
     Indicator:
       description: |
-        Compute indicators on closed candles. Pass indicator-specific parameters
-        such as time_period alongside name and interval. Daily rules accept any
-        API indicator. Stream rules support sma, ema, rsi, macd, bbands and roc.
-        Use roc for percentage change over a window. Warm up WebSocket indicators
-        from closed /time_series candles before evaluating the first tick.
-        EVAL: indicators use only candles built from injected ticks.
+        At creation the engine checks the local catalog of 102 daily methods
+        without a provider call. Stream rules allow sma, ema, rsi, macd,
+        bbands and roc on price inputs. Use roc for percentage change.
+        Additional properties carry method-specific calculation parameters
+        such as time_period. Check types, choices, verified bounds and
+        combinations. Unknown or unsupported names, invalid or unknown
+        parameters and invalid outputs return 400 with the offending path.
+        Forward only supplied calculation parameters to daily endpoints.
 
-        Match the provider's calculation and output conventions. Reject
-        unsupported stream indicators, invalid known parameters and unknown
-        outputs at creation with 400 and the offending field path.
+        Count closed candles including history before the replay window.
+        SMA(N) first qualifies at candle N and RSI(N) at N+1. A zero alone
+        says nothing about readiness. Warm up WebSocket indicators from
+        closed /time_series candles before evaluating the first tick.
+        EVAL: indicators use only candles built from injected ticks.
       type: object
       required: [name, interval]
       additionalProperties: true
@@ -705,13 +748,13 @@ components:
           type: string
           pattern: '\S'
           description: |
-            Optional selector for an indicator line. Use its exact key in the
-            API response's values. Omitting output selects the first line.
+            Select an exact key in the response's values, even for a single
+            line (maxidx for maxindex). Omission selects the first applicable
+            catalog line for the parameters, independent of JSON key order.
             For macd, the lines are macd (default), macd_signal and macd_hist.
             For bbands, the lines are upper_band (default), middle_band and
             lower_band. An unknown output returns 400 with the offending
-            field path and an actionable reason. The engine consumes output
-            before forwarding calculation parameters to Twelve Data.
+            field path, invalid key and allowed choices. Resolve output locally.
           example: macd_signal
     FieldOperand:
       type: object
@@ -737,7 +780,9 @@ components:
       description: |
         Snapshot at firing. For ordinary rules, key resolved operand values
         by path from the root, such as condition.left or condition.all[0].left.
-        The paths distinguish repeated operands and different indicator lines.
+        Keep every path, including those in short-circuited branches. Use null
+        for a confirmed missing, unready, undefined or unrepresentable operand.
+        Preserve all numeric values, including zero.
         For news, use item metadata such as ID, headline and source URL.
       type: object
       additionalProperties: true
@@ -811,6 +856,10 @@ components:
       properties:
         symbol:
           type: string
+          description: |
+            Require the exact EVAL: prefix and a nonblank, case-sensitive suffix.
+            Reject leading or trailing whitespace on the symbol. Repeated ticks
+            for the same symbol are allowed.
           pattern: '^EVAL:.*\S'
           example: 'EVAL:A'
         price:

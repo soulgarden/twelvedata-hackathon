@@ -1,19 +1,16 @@
 # Alert engine architecture
 
-This document describes the target architecture. Record implemented levels
-and their verification results in the [project README](../README.md).
-See the [HTTP contract](../api/openapi.yaml), [evaluation semantics](engine-semantics.md)
-and [test matrix](engine-test-matrix.md) for details.
-
-The first stage targets PostgreSQL rule creation, listing and deletion, alert
-listing, and controlled `EVAL:` ticks for conditions using prices and constants.
-HTTP defaults to `127.0.0.1:18080`. This stage alone demonstrates no external
-data integration or completed competition level.
+The L1–L3 implementation covers daily REST evaluation and replay, price-only
+WebSocket and injected ticks, and PostgreSQL recovery. HTTP defaults to
+`127.0.0.1:18080`. See the [README](../README.md) for verification results,
+the [HTTP contract](../api/openapi.yaml), [semantics](engine-semantics.md)
+and [test matrix](engine-test-matrix.md) for intended behavior.
 
 ## Process and ownership
 
-Run one Go process with PostgreSQL via `pgxpool`. Locally, `make run` invokes
-`go run . serve`. Keep `main.go` thin. The Cobra command composes dependencies,
+Run one active Go process per PostgreSQL database via `pgxpool`. Locally, `make run` builds
+a temporary binary without provider credentials and starts it with `serve`.
+Keep `main.go` thin. The Cobra command composes dependencies,
 starts HTTP and workers, and coordinates shutdown. Use `gin.New()` with explicit
 middleware and `log/slog`. Never log credentials or provider request URLs.
 
@@ -27,55 +24,49 @@ checks for rule semantics. Repositories embed separate `.sql` files with
 `//go:embed`. Workers handle feeds, scheduling and retries. Keep network
 calls outside database transactions.
 
-Inspect both operands throughout the tree at creation. Index active rules by
-symbol in memory and share identical indicator calculations. Serialize creation
-and deletion with that symbol's input order. Receipt determines membership.
-Finish work received before deletion even when processed later. Exclude
-subsequent observations.
-Persist the activation boundaries and rebuild the index on restart.
+**Rule versioning.** The [store](../app/engine/repository/store.go) publishes
+a new live rule revision after creation or deletion commits. The
+[socket reader](../app/engine/worker/stream_socket.go) captures that revision
+when it reads a frame. The inbox persists it with the input so processing
+and recovery use the same rule set. Deletion preserves earlier work. New rules see only
+later frames.
+
+## Daily evaluation
+
+Validate indicators on either side against the [catalog](../app/engine/service/catalog.go)
+at creation without a REST call. The 102 daily methods define allowed calculation
+parameters and ordered lines. Resolve `output` locally, including an explicit
+sole line. Keep server controls separate from supplied calculation parameters.
+
+Align closed candles and indicator rows by trading date. Count pre-window
+history toward readiness. SMA(N) needs N closes and RSI(N) needs N+1.
+A genuine zero is valid. A confirmed missing, unready, undefined or
+unrepresentable input makes only its comparison false and breaks its crossing
+history. Keep its path as `null` in a firing snapshot. A required source
+failure blocks the rule and symbol even under `any`. Preserve live state
+and fail incomplete replays with `503`. Evaluate a confirmed session close
+without waiting for the next daily row.
 
 ## Input and recovery
 
-WebSocket intake is planned. Separate durable intake from per-symbol processing.
-Start with batched PostgreSQL inbox writes and measure throughput and latency
-under load. Keep hot state in RAM and history and recovery checkpoints on disk.
-
-1. Capture WebSocket receipt time before queueing. Assign a sequence per symbol.
-   Append observations to the inbox in batches. Keep evaluation and REST
-   requests off the reader. A committed
-   append makes an input recoverable. A socket read alone offers no such guarantee.
-2. Partition work by symbol. Process each symbol in order, allowing different
-   symbols to run concurrently. While warming indicators, retain dependent work
-   durably in receipt order. Unaffected rules can proceed. Use finalized REST
-   candles only through each observation's evaluation position and merge overlaps
-   with the stream once. Only the active connection and subscription generation
-   may admit new events. Ignore stale callbacks after reconnect or resubscription
-   while retaining work already accepted.
-3. Feed WebSocket and injected observations through the same candle, indicator,
-   comparison and firing logic. Daily checks and private backtests use the same
-   evaluator. Keep previous operand pairs and the whole condition's armed state
-   per rule and symbol. Seed a new rule with the preceding pair whenever
-   reliable history exists. With continuity, 99 before creation and 101 on
-   the next tick fire a price crossing above 100. Creation itself leaves the
-   rule armed and produces no historical alert.
-4. Commit new alerts, state and processed positions together in PostgreSQL.
-   Key firings by rule, symbol and logical event identity. Keep original IDs,
-   times and operand snapshots. Publish in-memory changes only after commit.
-   Track progress separately for independently advancing consumers. Reclaim
-   inputs only through the contiguous committed prefix of every consumer that
-   needs them. A pending observation holds that boundary even if later work
-   has committed.
-5. On restart restore subscriptions promptly, then resume pending work from
-   committed positions. Restore open candles, indicator state or equivalent
-   history, correction boundaries and previous pairs before dependent checks.
-   Target stream recovery within 30 seconds. Mark any unproven continuity as
-   a gap. REST can repair closed candles, but cannot recover unseen tick order.
-   If a candle open at disconnect closed during the outage, apply its recovered
-   close exactly once before replaying buffered ticks. A stale REST response
-   must never undo a newer correction.
-
-For daily rules, evaluate a confirmed session close without waiting for the
-next daily row. A weekend or holiday can delay that row.
+1. Capture WebSocket receipt time before queueing. Quarantine frames whose
+   provider minute starts more than 60 seconds after receipt. Warn and count
+   each without advancing any market or rule state. Exactly 60 seconds is
+   allowed. This check never applies to injected ticks.
+2. A single writer batches inputs into the PostgreSQL inbox in receipt order,
+   reusing event IDs on retries. Inputs become durable at commit. A crash
+   can lose frames still in memory.
+3. A consumer reads a contiguous pending prefix. A valid WebSocket price is
+   a correction if and only if its minute precedes that symbol's greatest
+   accepted WebSocket minute. With no prior minute or on equality, process
+   an ordinary tick. REST and wall time never move this boundary. Record corrections
+   without evaluating price rules. Ordinary ticks share the injected price
+   evaluator. Commit processed positions, the minute boundary, last price,
+   gap status, latches and alerts together.
+4. On restart drain pending inputs even without a provider key. With a key,
+   restore subscriptions concurrently. Restore the WebSocket boundary without
+   assuming continuity. If continuity is uncertain, preserve latches and seed a new
+   crossing pair on the first ordinary tick. Target recovery within 30 seconds.
 
 For `POST /eval/ticks`, acquire affected symbols in stable order, validate against
 committed timestamps and process the array in order. Equal timestamps remain
@@ -84,7 +75,21 @@ distinct. Commit every symbol's results in **one transaction** before returning
 represent additional ticks. Consider optional `Idempotency-Key` support only
 at the end if time remains.
 
-## Overload and storage
+## L4 and L5 targets
+
+For L4, warm and repair candle history from REST. Merge it with buffered
+WebSocket inputs in receipt order. Exclude current and future candles at each
+position. Apply each finalized close once. A snapshot requested at t0 and
+received at t2 cannot undo a newer correction at t1. Recompute affected
+candles, indicators and previous pairs before dependent checks. Restore
+their state or replay history before resuming. Keep independent rules running.
+Ignore stale connection and subscription callbacks. Retain accepted inputs.
+
+For L5, index rules by symbol in RAM, share calculations and partition work
+by symbol. Track progress per consumer. Reclaim only the contiguous prefix
+committed by every required consumer. Pending work pins its inputs.
+
+### Overload and storage
 
 Bound in-memory queues and batches. Measure queue depth, oldest pending age,
 intake and processing rates, commit latency, disk headroom, gaps, reconnects
@@ -101,13 +106,13 @@ sustained deficit. Never silently discard ticks.
 bottleneck, replace the inbox with one local segmented append-only journal.
 Never write an input to both stores. Group appends for `fsync` and treat
 them as durable only after it succeeds. Recover valid records from the journal
-and resume from PostgreSQL
-consumer positions committed with state and alerts. Rotate segments and
+and resume from PostgreSQL consumer positions committed with state and
+alerts. Rotate segments and
 delete only those fully covered by every required consumer's contiguous
 watermark. Pending work pins segments. Disk pressure still requires
 backpressure and may force a reconnect. Local disk loss can lose pending
-input. Queue sizes, batch sizes, checkpoint frequency and RAM and disk
-history depths remain undecided. No WebSocket intake benchmark has run.
+input. Tune queue and batch sizes, checkpoint frequency and history depth
+from measurements. Intake throughput under load remains unverified.
 Indicator initialization and correction history need provider comparisons.
 
 ## Shared provider budget
@@ -115,5 +120,3 @@ Indicator initialization and correction history need provider comparisons.
 Persist one engine-wide allowance of 610 credits per minute across restarts.
 Coalesce identical requests, reuse fresh results and charge each outgoing
 call, including warm-up and retries. On `429`, wait for the next minute.
-A temporary failure preserves affected live state and delays catch-up.
-A backtest with incomplete required inputs fails as a whole with `503`.

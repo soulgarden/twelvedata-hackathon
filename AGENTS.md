@@ -78,13 +78,22 @@ Work in this repository. Keep the organizer's checkout and fixtures unchanged.
   activation. Confirm the market session has closed and use its close instant in UTC.
   Defer uncertain closes. Daily corrections affect future evaluations and fresh replays
   only. Preserve historical alerts.
-- An optional `indicator.output` selects a line by its exact key in the API response's
-  `values`. When omitted, use the first line of any multi-output indicator. For `macd`,
+- At creation, validate against the [local catalog](app/engine/service/catalog.go) of
+  102 daily methods without REST calls. Allow only the six L4 methods on streams.
+  Check calculation parameter types, enums, verified bounds and combinations.
+  Return `400` with the path for unknown or unsupported names, invalid or unknown
+  parameters and overrides of engine controls such as `symbol`, `apikey`, `order`,
+  `outputsize` and `dp`. Forward only supplied calculation parameters to daily endpoints.
+- Resolve `indicator.output` locally by exact key, including a sole line such as
+  `maxidx` for `maxindex`. Default to the first applicable catalog line for the
+  parameters, independent of JSON key order. For `macd`,
   the lines are `macd` (default), `macd_signal` and `macd_hist`. For `bbands`, the lines
   are `upper_band` (default), `middle_band` and `lower_band`.
 - Replay each symbol's closed API candles in chronological order and align series by date.
   Start armed for the first candle in the requested window. Use pre-window data only
-  for crossing history and indicator warm-up. Keep replay state and alerts isolated
+  for crossing history and indicator warm-up. Count all closed candles including
+  earlier history. SMA(N) first qualifies at N and RSI(N) at N+1. Never infer
+  readiness from zero. Keep replay state and alerts isolated
   from live state. The public 30-day window uses US trading days for stocks and ETFs
   and calendar days for crypto and forex. A proven shorter history is valid. Incomplete
   required inputs fail the entire replay with `503`.
@@ -94,12 +103,12 @@ Work in this repository. Keep the organizer's checkout and fixtures unchanged.
   snapshot at most 24 hours old even when daily evaluation is delayed.
   Backtests apply one current snapshot to the whole window, so field values may include
   information published after the candle date.
-- Confirmed missing data, including an absent field in a successful response or an indicator
-  with too few closed candles, makes only the affected comparison false. Never substitute
-  zero or NaN for undefined results. Follow provider behavior. An `any` can still
-  be true when another comparison is true. While required data
-  loads or after a transient fetch error such as a timeout or `429`, skip the affected live
-  evaluation and preserve rule state. Report a failed backtest if required inputs are unavailable.
+- A confirmed missing, unready, undefined or unrepresentable operand makes only
+  its comparison false and invalidates that comparison's previous pair. If another
+  branch fires under `any`, keep `null` at that operand path in `values` and retain
+  all valid numbers, including genuine zeros. A pending or failed required fetch
+  blocks the entire rule for that symbol even under `any`. Preserve live state
+  and fail the whole backtest with `503` if required data stays unavailable.
 - Accept news only as the entire condition `{"news":{}}`. Fire per rule and symbol
   for each distinct item published strictly after activation. For undated items use
   the first successful fetch as a silent baseline. Set `triggered_at` for newly seen
@@ -109,6 +118,8 @@ Work in this repository. Keep the organizer's checkout and fixtures unchanged.
 
 ## Stream processing
 
+- L1–L3 cover daily data, price streams and restart. Treat intraday indicator
+  processing and stream load requirements below as L4/L5 targets.
 - Route real and injected ticks through the same candle, indicator, rule and alert pipeline.
   The organizer leaves how to handle empty intervals to the team. The approved project policy
   skips empty intervals for both WebSocket and `EVAL:`. On the first real or injected tick in a
@@ -123,14 +134,18 @@ Work in this repository. Keep the organizer's checkout and fixtures unchanged.
 - A WebSocket timestamp identifies the price's minute. Capture receipt time at the engine
   before queueing and use it as `triggered_at` when the tick fires. Measure L5 latency from
   that receipt time to `detected_at`.
-- The organizer's WebSocket clarification says an older-minute event corrects the close of
-  an existing closed minute. The project interprets "older" as strictly earlier than the
-  greatest provider minute accepted for that symbol. Compare provider minutes independently
-  of wall-clock time. Treat even the first WebSocket event for a REST-finalized
-  minute as a correction. For a missing minute attempt REST recovery. Apply repeated
-  corrections by provider revision when available, otherwise by receipt order.
-  Isolate malformed frames and suspicious future minutes, warn and count them without
-  advancing the accepted minute. Deduplicate only proven duplicates.
+- On WebSocket only, quarantine a frame when the start of its provider minute is
+  strictly later than receipt plus 60 seconds. Exactly 60 seconds passes. Skip
+  malformed frames. Warn and count each rejection without advancing the accepted
+  minute or evaluation state. Keep future `EVAL:` timestamps valid.
+- A valid WebSocket price corrects a close if and only if its provider minute
+  precedes the greatest accepted WebSocket minute for that symbol. The first
+  valid frame for a symbol and equal minutes are ordinary. Neither REST nor wall
+  time advances this boundary. Restore it on restart without assuming continuity.
+  Use REST for history and repair. Exclude current and future candles at each
+  position, apply each close once and prevent stale responses from undoing newer
+  corrections. Order repeated corrections by provider revision when available,
+  otherwise by receipt. Deduplicate only proven duplicates.
 - The approved project correction policy recomputes affected candles, including affected
   `5min` and `1h` candles, and dependent indicators in data order before further evaluations
   for the symbol. Recover the previous left and right operand pairs for crossings from corrected
@@ -151,7 +166,7 @@ Work in this repository. Keep the organizer's checkout and fixtures unchanged.
 
 - Verify indicator formulas, initialization and correction history depth against the
   provider. Establish queue capacities, batch sizes, checkpoint frequency and RAM
-  and disk history depths from measurements. WebSocket intake is still planned.
+  and disk history depths from measurements. Benchmark the PostgreSQL inbox under load.
 
 ## HTTP contract
 
@@ -171,6 +186,9 @@ exact JSON envelopes. The Engine API is public and requires no authentication.
 
 - Return `404` for unknown, deleted or other users' rules on delete and backtest.
   Key each firing's `values` by operand path.
+- For each user, poll with `since` set to the greatest server `detected_at` seen
+  so far minus 30 seconds. Deduplicate by `alert_id` and periodically reconcile
+  all retained alerts without `since` to catch late commits and clock shifts.
 - Live alerts include unique `alert_id`, `rule_id`, `symbol`, `triggered_at`, `detected_at`
   and `values` at firing. `detected_at` records when the engine detected the firing. For daily
   evaluation, `triggered_at` is the candle's time. For stream evaluation, use the rules above.
@@ -212,13 +230,16 @@ exact JSON envelopes. The Engine API is public and requires no authentication.
   and types from OpenAPI 3.0.3 with `oapi-codegen`. Track `api/openapi.yaml`,
   `api/oapi-codegen.yaml`, `go.mod` and `go.sum`. Leave the generated
   `app/engine/controller/api/api.gen.go` ignored and never edit it manually.
-- Use PostgreSQL with `pgxpool`. For WebSocket processing, keep hot state and the
-  symbol index in RAM, with history and checkpoints on disk. Order activation,
-  deletion and ticks per symbol. Share calculations and bound queues.
-- Separate durable WebSocket intake from processing. Benchmark batched PostgreSQL
-  inbox writes first. Only if intake proves to be the bottleneck, replace the inbox
+- Run one active engine per PostgreSQL database via `pgxpool`. Publish a new
+  active rule version only on successful creation or deletion commit. Capture
+  it when reading each WebSocket frame and preserve it through recovery.
+  This versioning work is in progress. For L5, index rules by symbol in RAM,
+  share calculations and keep history and checkpoints on disk.
+- Append WebSocket inputs to the PostgreSQL inbox in batches before evaluation.
+  Resume committed pending inputs in order on restart. A socket read alone does
+  not guarantee recovery. Only if intake proves to be the bottleneck, replace the inbox
   with one local segmented journal using group `fsync`. Never dual-write inputs.
-  Rotate safely according to [consumer progress](docs/architecture.md#input-and-recovery).
+  Rotate safely according to [consumer progress](docs/architecture.md#l4-and-l5-targets).
   Apply backpressure and report gaps for all affected symbols.
 - Commit alerts, processing cursors and state together in PostgreSQL. Include rearming, previous values,
   timestamps, open candles and indicator state or equivalent replay data for both live and
