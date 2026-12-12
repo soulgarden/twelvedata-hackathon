@@ -1,0 +1,814 @@
+openapi: 3.0.3
+info:
+  title: Alert Engine API
+  version: 1.0.0
+  description: |
+    The API is public. No authentication or registration is required. Each
+    user path scopes all operations to that user. The Twelve Data API key
+    stays on the server. Rules, alerts and evaluation state survive restarts.
+
+    **Requests**
+
+    Send one JSON object per POST with Content-Type application/json.
+    Duplicate keys at any depth, unknown properties outside indicator
+    parameters, invalid numbers and malformed JSON return 400. Numbers must
+    be finite and representable as doubles. Errors identify the offending
+    field path or tick index when applicable. Oversized bodies return 413
+    and unsupported media types return 415.
+
+    Each POST is independent. Idempotency-Key is unsupported. Repeating a
+    create request creates a new rule. Resubmitted ticks are new observations
+    subject to the same ordering checks. Creation and deletion take effect
+    atomically before or after a tick batch, never partway through it.
+
+    **Evaluation context**
+
+    Inspect both operands throughout the tree, including every branch of
+    all and any. Constants can appear anywhere in an ordinary condition.
+    A wholly constant tree has no evaluation clock and returns 400.
+
+    - A price with only prices and constants elsewhere selects live ticks
+      and also supports an independent backtest on daily closes.
+    - Any combination of 1min, 5min and 1h indicators selects live ticks.
+    - A 1day indicator or field selects daily evaluation. Mixing either
+      with intraday indicators returns 400 with the conflicting paths.
+    - News is a separate root condition. EVAL: symbols support only stream
+      evaluation. If any symbol is incompatible, reject the entire operation
+      with 400.
+
+    **Stream order and corrections**
+
+    WebSocket and injected ticks share the same candle, indicator, rule
+    and alert processing. Skip empty intervals. For each interval, the first
+    ordinary tick in a later interval closes the last populated candle and
+    updates its indicators before evaluating that tick. Never synthesize
+    ticks, prices or candles. Wall time alone cannot advance this process.
+
+    A WebSocket timestamp identifies the provider minute. A minute strictly
+    earlier than the greatest minute accepted for that symbol corrects the
+    minute's close. A tick for a minute already finalized from REST is also
+    a correction, even on first receipt. Use provider revisions when available
+    to order repeated corrections, otherwise use arrival order.
+
+    Merge closed REST history and WebSocket observations in chronological
+    order without double counting. Recover missing closed candles from REST
+    where possible. Each evaluation sees only history available at its
+    position in the symbol's event sequence, even during catch-up. REST
+    candles alone cannot establish continuity between ticks.
+
+    Before subsequent evaluations, recompute affected candles (including
+    5min and 1h), indicators and previous crossing pairs from corrected
+    history. Corrections preserve current price, root armed state and prior
+    alerts with their original values. They never evaluate a rule, rearm it
+    or emit retroactive alerts. Recalculation depth and history retention
+    are unspecified.
+
+    **Daily observations**
+
+    Evaluate each symbol at every newly closed daily candle whose close is
+    strictly after activation. Use the instrument's trading session and
+    confirm the close where possible. Defer uncertain closes and catch up
+    in order. Daily corrections affect future evaluations and new backtests
+    without creating retroactive alerts or changing existing ones.
+security: []
+
+paths:
+  /users/{user_id}/rules:
+    parameters:
+      - $ref: '#/components/parameters/UserPath'
+    post:
+      operationId: createRule
+      summary: Create a rule for one or more symbols
+      description: |
+        Validate the entire rule before storing it. A new rule starts armed
+        for every symbol. It never inherits another rule's state or fires
+        on historical data. Check the first tick after activation even if
+        its event timestamp predates creation. A reliable preceding pair of
+        operand values can seed a crossing. For example, after a tick at 99,
+        a newly created price crosses_above 100 rule fires on the next tick
+        at 101 if the observations are consecutive.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RuleInput'
+            examples:
+              stream:
+                value:
+                  name: EUR/USD above 1.085 with low RSI
+                  symbols: [EUR/USD]
+                  condition:
+                    all:
+                      - left: {price: {}}
+                        op: crosses_above
+                        right: {value: 1.085}
+                      - left:
+                          indicator: {name: rsi, interval: 5min, time_period: 14}
+                        op: lt
+                        right: {value: 40}
+              macdSignal:
+                summary: Select the MACD signal line with macd_signal
+                value:
+                  name: MACD signal above zero
+                  symbols: [BTC/USD]
+                  condition:
+                    left:
+                      indicator: {name: macd, interval: 1h, output: macd_signal}
+                    op: gt
+                    right: {value: 0}
+              daily:
+                value:
+                  name: Positive earnings surprise or oversold
+                  symbols: [AAPL, MSFT]
+                  condition:
+                    any:
+                      - left: {field: earnings.earnings.0.surprise_prc}
+                        op: gt
+                        right: {value: 0}
+                      - left:
+                          indicator: {name: rsi, interval: 1day, time_period: 14}
+                        op: lt
+                        right: {value: 30}
+              news:
+                summary: One alert per fresh news item
+                value:
+                  name: Fresh AAPL news
+                  symbols: [AAPL]
+                  condition: {news: {}}
+      responses:
+        '201':
+          description: Rule created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuleCreated'
+              example: {rule_id: r1}
+        '400':
+          description: Malformed JSON or invalid rule
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              examples:
+                unsupportedInterval:
+                  value:
+                    error: 'condition.all[1].left.indicator.interval: expected 1min, 5min, 1h or 1day, got 13min'
+                unknownOutput:
+                  value:
+                    error: 'condition.left.indicator.output: unknown MACD output signal. Use macd, macd_signal or macd_hist.'
+                mixedContexts:
+                  value:
+                    error: 'condition.all[1].left.field: cannot mix daily data with condition.all[0].right.indicator.interval (5min). Use separate rules.'
+                constantTree:
+                  value:
+                    error: 'condition: include a price, indicator or field to select an evaluation context'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    get:
+      operationId: listRules
+      summary: List the user's rules
+      responses:
+        '200':
+          description: Original definitions with IDs. A new user receives an empty array.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuleList'
+              example:
+                rules:
+                  - rule_id: r1
+                    name: Test crossing
+                    symbols: ['EVAL:A']
+                    condition:
+                      left: {price: {}}
+                      op: crosses_above
+                      right: {value: 1.085}
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /users/{user_id}/rules/{rule_id}:
+    parameters:
+      - $ref: '#/components/parameters/UserPath'
+      - $ref: '#/components/parameters/RulePath'
+    delete:
+      operationId: deleteRule
+      summary: Remove a rule from the user's list and stop evaluating it
+      description: |
+        Keep previously emitted alerts. A backtest already started uses
+        its rule snapshot. Repeated deletion, a missing ID or an ID owned
+        by another user returns 404.
+      responses:
+        '204':
+          description: Rule deleted
+        '404':
+          $ref: '#/components/responses/RuleNotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /users/{user_id}/alerts:
+    parameters:
+      - $ref: '#/components/parameters/UserPath'
+    get:
+      operationId: listAlerts
+      summary: List the user's alerts in ascending detection time
+      parameters:
+        - name: since
+          in: query
+          description: |
+            Include detections at or after this timestamp, even if the
+            triggering event occurred earlier. Omit since for all alerts.
+            A repeated, blank or malformed since returns 400.
+          schema:
+            $ref: '#/components/schemas/Timestamp'
+          example: '2026-12-12T15:00:00Z'
+      responses:
+        '200':
+          description: |
+            Order by detected_at ascending, then by write order for ties.
+            An empty result contains an empty array.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AlertList'
+              example:
+                alerts:
+                  - alert_id: a1
+                    rule_id: r1
+                    symbol: 'EVAL:A'
+                    triggered_at: '2026-12-12T15:00:00.480Z'
+                    detected_at: '2026-12-12T15:04:10.012Z'
+                    values: {condition.left: 1.0852, condition.right: 1.085}
+        '400':
+          description: Invalid detection time filter
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example: {error: 'since: expected an RFC 3339 timestamp with a time zone'}
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /users/{user_id}/rules/{rule_id}/backtest:
+    parameters:
+      - $ref: '#/components/parameters/UserPath'
+      - $ref: '#/components/parameters/RulePath'
+    get:
+      operationId: backtestRule
+      summary: Replay the last N closed trading days for each symbol
+      description: |
+        Use the rule snapshot at the start of replay, even if the rule is
+        deleted during the request. Replay only price-only or daily rules.
+        An intraday indicator, news or any EVAL: symbol returns 400 for the
+        whole request. Use private state, leaving live rules, evaluations
+        and alerts unchanged.
+
+        Each symbol's closed daily API candles define its trading days.
+        Exclude open candles and align daily series by trading date. Evaluate
+        chronologically, starting armed on the first day of the window. Use
+        earlier history only for indicator warm-up and the immediately
+        preceding crossing pair. Return only firings within the window.
+
+        Freeze one current field snapshot per symbol for the entire replay,
+        including crossing context. It may include reports published after
+        a candle's date. A confirmed shorter history uses the available
+        closed days. Incomplete or unavailable required data for any symbol
+        fails the entire request with 503.
+      parameters:
+        - name: days
+          in: query
+          description: |
+            Positive number of closed trading days per symbol. Defaults to 30
+            when omitted. Repeated, blank or malformed values return 400.
+          schema:
+            type: integer
+            minimum: 1
+            default: 30
+          example: 30
+      responses:
+        '200':
+          description: Replay results with candle dates. An empty result contains an empty array.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BacktestResult'
+              example:
+                alerts:
+                  - symbol: AAPL
+                    triggered_at: '2026-11-11'
+                    values: {'condition.all[0].left': 355.63, 'condition.all[0].right': 355}
+        '400':
+          description: Invalid days, intraday or news condition, or an EVAL symbol
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example: {error: 'condition.left.indicator.interval: daily replay requires 1day, got 5min'}
+        '404':
+          $ref: '#/components/responses/RuleNotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          description: Required replay data is incomplete or the service is temporarily unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example: {error: 'AAPL: daily candles unavailable, retry later'}
+
+  /eval/ticks:
+    post:
+      operationId: submitTicks
+      summary: Process an entire batch of evaluation ticks atomically
+      security: []
+      description: |
+        This endpoint is public and requires no authentication. Send JSON with
+        Content-Type set to application/json. No other request headers are required.
+        EVAL: symbols receive only injected ticks and start without historical
+        data, WebSocket subscriptions or REST warm-up. In the shared stream
+        pipeline, their input timestamps drive candle boundaries and evaluation.
+        Skip empty intervals. The first tick in a later interval closes the
+        last populated candle and updates indicators before checking that tick.
+
+        Serialize validation and processing per symbol across concurrent
+        requests. Accept only EVAL: symbols. Compare timestamps as instants
+        against the previous committed tick for that symbol and earlier
+        ticks in the batch. Equal timestamps are distinct ticks in receive
+        order. Future timestamps are valid. WebSocket corrections never
+        apply here.
+
+        An earlier timestamp for any symbol returns 400. A rejected batch
+        changes no in-memory or durable state for any symbol, including
+        prices, candles, indicators, rule state and alerts. An empty ticks
+        array returns 200 with {"accepted": 0} and changes no state.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TickBatch'
+            example:
+              ticks:
+                - {symbol: 'EVAL:A', price: 1.0849, timestamp: '2026-12-12T15:00:00.120Z'}
+                - {symbol: 'EVAL:A', price: 1.0852, timestamp: '2026-12-12T15:00:00.480Z'}
+      responses:
+        '200':
+          description: |
+            All ticks have been evaluated and committed. Their alerts are
+            immediately readable. The accepted count equals the batch size.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TicksAccepted'
+              example: {accepted: 2}
+        '400':
+          description: Malformed JSON, invalid tick or timestamp regression, with an actionable reason.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                error: 'ticks[3]: EVAL:A timestamp 2026-12-12T15:00:00.100Z is before the previous tick'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+components:
+  parameters:
+    UserPath:
+      name: user_id
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+      example: trader-1
+    RulePath:
+      name: rule_id
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/RuleID'
+  responses:
+    BodyTooLarge:
+      description: Request body exceeds the server's size limit
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+          example: {error: 'body: request too large'}
+    UnsupportedMediaType:
+      description: Missing or unsupported request media type
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+          example: {error: 'Content-Type: expected application/json'}
+    InternalError:
+      description: Unexpected server error
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+          example: {error: 'internal server error'}
+    ServiceUnavailable:
+      description: Service or required dependency is unavailable
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+          example: {error: 'storage unavailable, retry later'}
+    RuleNotFound:
+      description: No rule with this ID belongs to the specified user
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+          example: {error: 'rule_id: rule not found'}
+  schemas:
+    ApiError:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: string
+          minLength: 1
+          description: Actionable reason with the field path or tick index when applicable.
+    RuleID:
+      type: string
+      minLength: 1
+      example: r1
+    Symbol:
+      description: |
+        Nonblank symbol. The EVAL: prefix requires a nonblank suffix and
+        designates a symbol that receives only injected ticks.
+      type: string
+      minLength: 1
+      pattern: '\S'
+      not:
+        pattern: '^EVAL:\s*$'
+      example: EUR/USD
+    Symbols:
+      type: array
+      uniqueItems: true
+      minItems: 1
+      items:
+        $ref: '#/components/schemas/Symbol'
+    Timestamp:
+      type: string
+      format: date-time
+      x-go-type: string
+      description: |
+        RFC 3339 timestamp with Z or a numeric UTC offset. Normalize to UTC
+        without losing precision for ordering, filtering and event times.
+      example: '2026-12-12T15:00:00.480Z'
+    AlertTimestamp:
+      type: string
+      format: date-time
+      pattern: ':[0-9]{2}(\.[0-9]{3}([0-9]{3,})?)?Z$'
+      x-go-type: string
+      description: |
+        UTC RFC 3339 output ending in Z. Use zero, three or six fractional
+        digits when exact. Preserve higher precision when necessary without
+        rounding or truncation.
+      example: '2026-12-12T15:00:00.480Z'
+    RuleInput:
+      type: object
+      additionalProperties: false
+      required: [name, symbols, condition]
+      properties:
+        name:
+          type: string
+          description: Required, may be empty.
+        symbols:
+          $ref: '#/components/schemas/Symbols'
+        condition:
+          $ref: '#/components/schemas/RuleCondition'
+    RuleCreated:
+      type: object
+      additionalProperties: false
+      required: [rule_id]
+      properties:
+        rule_id:
+          $ref: '#/components/schemas/RuleID'
+    Rule:
+      type: object
+      additionalProperties: false
+      required: [rule_id, name, symbols, condition]
+      properties:
+        rule_id:
+          $ref: '#/components/schemas/RuleID'
+        name:
+          type: string
+          description: Required, may be empty.
+        symbols:
+          $ref: '#/components/schemas/Symbols'
+        condition:
+          $ref: '#/components/schemas/RuleCondition'
+    RuleList:
+      type: object
+      additionalProperties: false
+      required: [rules]
+      properties:
+        rules:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rule'
+    RuleCondition:
+      description: |
+        Evaluate the full tree independently for each rule and symbol. For
+        ordinary conditions, emit once when the root becomes true, including
+        on a true first threshold observation. Rearm only after false, even
+        across a restart. News uses item identity instead.
+
+        Confirmed missing data or too few closed candles for an indicator
+        make only the affected comparison false. Another child can still
+        satisfy any. If required data is still loading or a fetch fails
+        temporarily, skip the affected live evaluation and preserve rule
+        state even under any. Never substitute zero or a nonfinite value
+        for missing or undefined data.
+      oneOf:
+        - $ref: '#/components/schemas/AllCondition'
+        - $ref: '#/components/schemas/AnyCondition'
+        - $ref: '#/components/schemas/Comparison'
+        - $ref: '#/components/schemas/NewsCondition'
+    NewsCondition:
+      description: |
+        Only at the root, for real symbols. Emit one alert per fresh item,
+        rule and symbol across polls and restarts. A dated item qualifies
+        only if published strictly after activation. For undated items the
+        first successful poll establishes a baseline without firing. Alert
+        on unseen undated items in subsequent successful polls.
+
+        Identify items by stable provider ID, otherwise canonical URL,
+        otherwise a hash of source, published_at and headline. Include
+        item metadata in values when available.
+      type: object
+      additionalProperties: false
+      required: [news]
+      properties:
+        news:
+          type: object
+          additionalProperties: false
+    Condition:
+      description: Nested condition. News is allowed only at the rule root.
+      oneOf:
+        - $ref: '#/components/schemas/AllCondition'
+        - $ref: '#/components/schemas/AnyCondition'
+        - $ref: '#/components/schemas/Comparison'
+    AllCondition:
+      type: object
+      additionalProperties: false
+      required: [all]
+      properties:
+        all:
+          description: Every child must be true.
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/Condition'
+    AnyCondition:
+      type: object
+      additionalProperties: false
+      required: [any]
+      properties:
+        any:
+          description: At least one child must be true.
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/Condition'
+    Comparison:
+      type: object
+      additionalProperties: false
+      required: [left, op, right]
+      properties:
+        left:
+          $ref: '#/components/schemas/Operand'
+        op:
+          $ref: '#/components/schemas/Operator'
+        right:
+          $ref: '#/components/schemas/Operand'
+    Operator:
+      type: string
+      enum: [gt, gte, lt, lte, crosses_above, crosses_below]
+      description: |
+        gt, gte, lt and lte compare current values. crosses_above requires
+        previous left <= right and current left > right. crosses_below requires
+        previous left >= right and current left < right. Both require a complete
+        pair at the immediately preceding observation. Track both
+        operands even in short-circuited branches. Without a reliable pair
+        or proof of continuity, a crossing is false. A gap alone never
+        rearms the rule.
+
+        On the stream, an indicator crossing a fixed level is true only on the
+        tick that closes the crossing candle. A price filter matching later
+        cannot reuse that crossing. Price can cross an unchanged indicator
+        value on any tick.
+    Operand:
+      oneOf:
+        - $ref: '#/components/schemas/ConstantOperand'
+        - $ref: '#/components/schemas/PriceOperand'
+        - $ref: '#/components/schemas/IndicatorOperand'
+        - $ref: '#/components/schemas/FieldOperand'
+    ConstantOperand:
+      type: object
+      additionalProperties: false
+      required: [value]
+      properties:
+        value:
+          type: number
+          format: double
+    PriceOperand:
+      type: object
+      additionalProperties: false
+      required: [price]
+      properties:
+        price:
+          description: Current tick price on the stream or latest closed daily candle's close.
+          type: object
+          additionalProperties: false
+    IndicatorOperand:
+      type: object
+      additionalProperties: false
+      required: [indicator]
+      properties:
+        indicator:
+          $ref: '#/components/schemas/Indicator'
+    Indicator:
+      description: |
+        Compute indicators on closed candles. Pass indicator-specific parameters
+        such as time_period alongside name and interval. Daily rules accept any
+        API indicator. Stream rules support sma, ema, rsi, macd, bbands and roc.
+        Use roc for percentage change over a window. Warm up WebSocket indicators
+        from closed /time_series candles before evaluating the first tick.
+        EVAL: indicators use only candles built from injected ticks.
+
+        Match the provider's calculation and output conventions. Reject
+        unsupported stream indicators, invalid known parameters and unknown
+        outputs at creation with 400 and the offending field path.
+      type: object
+      required: [name, interval]
+      additionalProperties: true
+      properties:
+        name:
+          type: string
+          pattern: '^[A-Za-z][A-Za-z0-9_]*$'
+          description: Indicator endpoint identifier.
+          example: rsi
+        interval:
+          type: string
+          enum: [1min, 5min, 1h, 1day]
+        output:
+          type: string
+          pattern: '\S'
+          description: |
+            Optional selector for an indicator line. Use its exact key in the
+            API response's values. Omitting output selects the first line.
+            For macd, the lines are macd (default), macd_signal and macd_hist.
+            For bbands, the lines are upper_band (default), middle_band and
+            lower_band. An unknown output returns 400 with the offending
+            field path and an actionable reason. The engine consumes output
+            before forwarding calculation parameters to Twelve Data.
+          example: macd_signal
+    FieldOperand:
+      type: object
+      additionalProperties: false
+      required: [field]
+      properties:
+        field:
+          type: string
+          pattern: '^[A-Za-z][A-Za-z0-9_]*(\.[^.]+)+$'
+          not:
+            pattern: '\.(0[0-9]+|[-+][0-9]+|\s+)(\.|$)'
+          description: |
+            Endpoint identifier followed by a case-sensitive dotted path.
+            Numeric segments are zero-based array indices without signs or
+            leading zeros. For reports, index 0 is the latest report. Invalid
+            syntax returns 400. A valid but missing path, out-of-range index,
+            null or nonnumeric value makes only this comparison false.
+            Accept finite numbers and numeric strings. Values with units or
+            percent signs are nonnumeric. Use current field data at most
+            24 hours old, including for delayed evaluations.
+          example: income_statement.income_statement.1.sales
+    AlertValues:
+      description: |
+        Snapshot at firing. For ordinary rules, key resolved operand values
+        by path from the root, such as condition.left or condition.all[0].left.
+        The paths distinguish repeated operands and different indicator lines.
+        For news, use item metadata such as ID, headline and source URL.
+      type: object
+      additionalProperties: true
+      example: {condition.left: 1.0852, condition.right: 1.085}
+    Alert:
+      description: |
+        Each firing has one unique alert_id. detected_at records when the engine
+        detected the firing. The source determines triggered_at.
+
+        - WebSocket alerts use the instant the engine received the triggering
+          event, before queuing. Level 5 requires less than one second from
+          receipt to detected_at, including queue time.
+        - EVAL: alerts use the exact timestamp of the triggering input tick,
+          even when it closes a candle. The difference from detected_at does
+          not measure Level 5 latency.
+        - Daily alerts use the session's candle close time in UTC.
+        - News alerts use the item's publication time or its first observation
+          time when undated.
+      type: object
+      additionalProperties: false
+      required: [alert_id, rule_id, symbol, triggered_at, detected_at, values]
+      properties:
+        alert_id:
+          type: string
+          minLength: 1
+        rule_id:
+          $ref: '#/components/schemas/RuleID'
+        symbol:
+          $ref: '#/components/schemas/Symbol'
+        triggered_at:
+          $ref: '#/components/schemas/AlertTimestamp'
+        detected_at:
+          $ref: '#/components/schemas/AlertTimestamp'
+        values:
+          $ref: '#/components/schemas/AlertValues'
+    AlertList:
+      type: object
+      additionalProperties: false
+      required: [alerts]
+      properties:
+        alerts:
+          type: array
+          items:
+            $ref: '#/components/schemas/Alert'
+    BacktestAlert:
+      type: object
+      additionalProperties: false
+      required: [symbol, triggered_at, values]
+      properties:
+        symbol:
+          $ref: '#/components/schemas/Symbol'
+        triggered_at:
+          type: string
+          format: date
+          description: Trading date of the closed candle, in YYYY-MM-DD format.
+        values:
+          $ref: '#/components/schemas/AlertValues'
+    BacktestResult:
+      type: object
+      additionalProperties: false
+      required: [alerts]
+      properties:
+        alerts:
+          type: array
+          items:
+            $ref: '#/components/schemas/BacktestAlert'
+    Tick:
+      type: object
+      additionalProperties: false
+      required: [symbol, price, timestamp]
+      properties:
+        symbol:
+          type: string
+          pattern: '^EVAL:.*\S'
+          example: 'EVAL:A'
+        price:
+          type: number
+          format: double
+          description: Finite price, including zero and negative values.
+        timestamp:
+          $ref: '#/components/schemas/Timestamp'
+    TickBatch:
+      type: object
+      additionalProperties: false
+      required: [ticks]
+      properties:
+        ticks:
+          type: array
+          items:
+            $ref: '#/components/schemas/Tick'
+    TicksAccepted:
+      type: object
+      additionalProperties: false
+      required: [accepted]
+      properties:
+        accepted:
+          type: integer
+          minimum: 0
